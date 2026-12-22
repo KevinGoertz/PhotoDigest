@@ -47,6 +47,7 @@ export interface DirectoryNode {
   totalPhotoCount: number;
   modifiedAt: number;
   hasCacheDb: boolean;
+  hasChildren?: boolean;
   children: DirectoryNode[];
 }
 

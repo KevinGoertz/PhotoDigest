@@ -41,6 +41,7 @@ export interface DirectoryNode {
   totalPhotoCount: number;
   modifiedAt: number;
   hasCacheDb: boolean;
+  hasChildren?: boolean;
   children: DirectoryNode[];
 }
 
@@ -470,8 +471,20 @@ function walkDirectoryTree(absDir: string, relPosix: string, sortOrder: Director
     totalPhotoCount,
     modifiedAt: Math.round(stat.mtimeMs),
     hasCacheDb,
+    hasChildren: sortedChildren.length > 0,
     children: sortedChildren,
   };
+}
+
+export function getFolderChildren(relativeFolder: string, sortOverride?: DirectorySortOrder): DirectoryNode[] {
+  const cfg = loadConfig();
+  const sortOrder = sortOverride || cfg.dirSortOrder;
+  const { absPath, relPosix } = resolveSafeFolder(cfg.libraryPath, relativeFolder);
+  if (!fs.existsSync(absPath) || !fs.statSync(absPath).isDirectory()) {
+    throw new Error(`Folder not found: ${relativeFolder}`);
+  }
+  const node = walkDirectoryTree(absPath, relPosix, sortOrder);
+  return node.children;
 }
 
 export function getDirectoryTree(sortOverride?: DirectorySortOrder): {

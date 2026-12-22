@@ -33,6 +33,7 @@ export function PhotoImage({
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let cancelled = false;
+    setAsyncSrc(null);
     const load = recycleId
       ? api.resolveRecycleBinSrc(recycleId)
       : api.resolveImageSrc(folder, fileName, variant, cacheKey);
@@ -53,7 +54,12 @@ export function PhotoImage({
   const src = syncSrc ?? asyncSrc;
 
   if (!src) {
-    return <div className={className} aria-label={alt} />;
+    return (
+      <div
+        className={`${className ?? ''} bg-[var(--bg-subtle)] animate-pulse`}
+        aria-label={`Loading ${alt}`}
+      />
+    );
   }
 
   return (

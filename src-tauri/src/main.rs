@@ -15,6 +15,7 @@ fn main() {
             commands::save_config,
             commands::pick_library_folder,
             commands::list_tree,
+            commands::list_folder_children,
             commands::list_folder_photos,
             commands::get_photo_data_url,
             commands::rate_photo,

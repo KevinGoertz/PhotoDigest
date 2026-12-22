@@ -16,6 +16,7 @@ import {
   ensureSampleLibrarySeeded,
   getCacheStats,
   getDirectoryTree,
+  getFolderChildren,
   getFolderPhotos,
   getPhotoBinary,
   getRecycleBinImage,
@@ -71,6 +72,16 @@ async function startServer(): Promise<void> {
       res.json(getDirectoryTree(sortParam));
     } catch (err) {
       sendError(res, err, 500);
+    }
+  });
+
+  app.get('/api/tree/children', (req: Request, res: Response) => {
+    try {
+      const folder = typeof req.query.folder === 'string' ? req.query.folder : '';
+      const sortParam = typeof req.query.sort === 'string' ? (req.query.sort as DirectorySortOrder) : undefined;
+      res.json({ children: getFolderChildren(folder, sortParam) });
+    } catch (err) {
+      sendError(res, err, 400);
     }
   });
 

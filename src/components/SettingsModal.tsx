@@ -74,7 +74,7 @@ export function SettingsModal({
     if (tab === 'cache') {
       setCacheLoading(true);
       api
-        .getCacheStats()
+        .getCacheStats(currentFolder)
         .then((res) => setCacheStats(res.stats))
         .catch(() => {})
         .finally(() => setCacheLoading(false));
@@ -84,7 +84,7 @@ export function SettingsModal({
         .then((res) => setRepoFiles(res.files))
         .catch(() => {});
     }
-  }, [open, tab, repoFiles.length]);
+  }, [open, tab, currentFolder, repoFiles.length]);
 
   if (!open) return null;
 
@@ -105,13 +105,26 @@ export function SettingsModal({
     setRebuilding(true);
     try {
       await api.rebuildCache(folder);
-      const res = await api.getCacheStats();
+      const res = await api.getCacheStats(folder !== undefined ? folder : undefined);
       setCacheStats(res.stats);
       onCacheRebuilt();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Cache rebuild failed');
     } finally {
       setRebuilding(false);
+    }
+  };
+
+  const handleScanAllStats = async () => {
+    setCacheLoading(true);
+    setError('');
+    try {
+      const res = await api.getCacheStats();
+      setCacheStats(res.stats);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to scan folders');
+    } finally {
+      setCacheLoading(false);
     }
   };
 
@@ -319,11 +332,19 @@ export function SettingsModal({
                     Per-Directory SQLite Cache (<span className="font-mono text-xs">image_cache.db</span>)
                   </div>
                   <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-                    {cacheStats.length} folder databases · {formatFileSize(totalDbBytes)} total on disk · target {config.viewMaxEdge}px preview
+                    Thumbnails build lazily per folder as you browse · {formatFileSize(totalDbBytes)} shown · target {config.viewMaxEdge}px preview
                   </p>
                 </div>
 
                 <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={cacheLoading || rebuilding}
+                    onClick={handleScanAllStats}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    Scan All Folders
+                  </button>
                   <button
                     type="button"
                     disabled={rebuilding}

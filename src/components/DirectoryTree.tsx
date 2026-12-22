@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, Database, Folder, FolderOpen, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Database, Folder, FolderOpen, Loader2, Trash2 } from 'lucide-react';
 import { DirectoryNode, DirectorySortOrder } from '../types';
 
 interface DirectoryTreeProps {
@@ -7,8 +7,9 @@ interface DirectoryTreeProps {
   isRecycleBinSelected: boolean;
   recycleBinCount: number;
   expandedPaths: Set<string>;
+  loadingPaths: Set<string>;
   sortOrder: DirectorySortOrder;
-  onToggleExpand: (folderPath: string) => void;
+  onToggleExpand: (node: DirectoryNode) => void;
   onSelectFolder: (folderPath: string) => void;
   onSelectRecycleBin: () => void;
   onSortOrderChange: (sort: DirectorySortOrder) => void;
@@ -20,6 +21,7 @@ export function DirectoryTree({
   isRecycleBinSelected,
   recycleBinCount,
   expandedPaths,
+  loadingPaths,
   sortOrder,
   onToggleExpand,
   onSelectFolder,
@@ -27,8 +29,9 @@ export function DirectoryTree({
   onSortOrderChange,
 }: DirectoryTreeProps) {
   const renderNode = (node: DirectoryNode, depth: number) => {
-    const hasChildren = node.children.length > 0;
+    const canExpand = node.hasChildren ?? node.children.length > 0;
     const isExpanded = expandedPaths.has(node.path);
+    const isLoadingChildren = loadingPaths.has(node.path);
     const isSelected = !isRecycleBinSelected && selectedFolder === node.path;
 
     return (
@@ -43,24 +46,30 @@ export function DirectoryTree({
           onClick={() => onSelectFolder(node.path)}
           role="treeitem"
           aria-selected={isSelected}
-          aria-expanded={hasChildren ? isExpanded : undefined}
+          aria-expanded={canExpand ? isExpanded : undefined}
         >
           <button
             type="button"
             tabIndex={-1}
             onClick={(e) => {
               e.stopPropagation();
-              if (hasChildren) onToggleExpand(node.path);
+              if (canExpand) onToggleExpand(node);
             }}
             className={`w-4 h-4 flex items-center justify-center shrink-0 rounded hover:bg-black/5 dark:hover:bg-white/10 ${
-              hasChildren ? 'opacity-80' : 'opacity-0 pointer-events-none'
+              canExpand ? 'opacity-80' : 'opacity-0 pointer-events-none'
             }`}
             aria-label={isExpanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
           >
-            {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            {isLoadingChildren ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : isExpanded ? (
+              <ChevronDown className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" />
+            )}
           </button>
 
-          {isExpanded && hasChildren ? (
+          {isExpanded && canExpand ? (
             <FolderOpen
               className={`w-4 h-4 shrink-0 ${isSelected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}`}
               strokeWidth={1.75}
@@ -88,11 +97,11 @@ export function DirectoryTree({
               isSelected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
             }`}
           >
-            {node.photoCount > 0 ? node.photoCount : node.totalPhotoCount > 0 ? node.totalPhotoCount : '0'}
+            {node.photoCount}
           </span>
         </div>
 
-        {hasChildren && isExpanded && (
+        {isExpanded && node.children.length > 0 && (
           <div role="group">{node.children.map((child) => renderNode(child, depth + 1))}</div>
         )}
       </div>

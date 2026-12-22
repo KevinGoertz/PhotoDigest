@@ -10,7 +10,7 @@ import {
   Undo2,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, formatFileSize } from './api';
+import { api, clearImageDataCache, formatFileSize } from './api';
 import { DirectoryTree } from './components/DirectoryTree';
 import { ImageViewer } from './components/ImageViewer';
 import { RecycleBinView } from './components/RecycleBinView';
@@ -27,16 +27,22 @@ import {
   ViewMode,
 } from './types';
 
-function collectAllPaths(node: DirectoryNode): string[] {
-  const paths = [node.path];
-  for (const child of node.children) {
-    paths.push(...collectAllPaths(child));
+function attachChildren(node: DirectoryNode, targetPath: string, children: DirectoryNode[]): DirectoryNode {
+  if (node.path === targetPath) {
+    return { ...node, children, hasChildren: children.length > 0 };
   }
-  return paths;
+  if (node.children.length === 0) return node;
+  return {
+    ...node,
+    children: node.children.map((c) => attachChildren(c, targetPath, children)),
+  };
 }
 
 function findFirstFolderWithPhotos(node: DirectoryNode): string | null {
   if (node.photoCount > 0) return node.path;
+  for (const child of node.children) {
+    if (child.photoCount > 0) return child.path;
+  }
   for (const child of node.children) {
     const found = findFirstFolderWithPhotos(child);
     if (found !== null) return found;
@@ -57,6 +63,7 @@ export default function App() {
   const [treeRoot, setTreeRoot] = useState<DirectoryNode | null>(null);
   const [recycleBinCount, setRecycleBinCount] = useState(0);
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set(['']));
+  const [loadingPaths, setLoadingPaths] = useState<Set<string>>(new Set());
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   const [selectedFolder, setSelectedFolder] = useState<string>('');
@@ -80,6 +87,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const initializedRef = useRef(false);
+  const folderReqIdRef = useRef(0);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -109,9 +117,11 @@ export default function App() {
 
   const loadFolder = useCallback(
     async (folder: string, filter: RatingFilter, focusFileName?: string) => {
+      const reqId = ++folderReqIdRef.current;
       setLoadingPhotos(true);
       try {
         const res = await api.getFolderPhotos(folder, filter);
+        if (reqId !== folderReqIdRef.current) return;
         setPhotos(res.photos);
         setTotalInFolder(res.totalInFolder);
         setDbSizeBytes(res.dbSizeBytes);
@@ -122,9 +132,12 @@ export default function App() {
           setSelectedIndex((prev) => (res.photos.length === 0 ? 0 : Math.min(prev, res.photos.length - 1)));
         }
       } catch (err) {
+        if (reqId !== folderReqIdRef.current) return;
         showToast(err instanceof Error ? err.message : 'Unable to load folder');
       } finally {
-        setLoadingPhotos(false);
+        if (reqId === folderReqIdRef.current) {
+          setLoadingPhotos(false);
+        }
       }
     },
     [showToast]
@@ -153,7 +166,8 @@ export default function App() {
         const cfg = await api.getConfig();
         setConfig(cfg);
         const root = await refreshTree(cfg.dirSortOrder);
-        setExpandedPaths(new Set(collectAllPaths(root)));
+        // Only expand the root node by default so large libraries stay instant
+        setExpandedPaths(new Set(['']));
         const firstFolder = findFirstFolderWithPhotos(root) ?? '';
         setSelectedFolder(firstFolder);
         await Promise.all([loadFolder(firstFolder, 'all'), refreshUndoCount()]);
@@ -166,6 +180,7 @@ export default function App() {
 
   const handleSelectFolder = useCallback(
     (folderPath: string) => {
+      clearImageDataCache();
       setIsRecycleBinSelected(false);
       setSelectedFolder(folderPath);
       setSelectedIndex(0);
@@ -179,14 +194,44 @@ export default function App() {
     loadRecycleBin();
   }, [loadRecycleBin]);
 
-  const handleToggleExpand = useCallback((folderPath: string) => {
-    setExpandedPaths((prev) => {
-      const next = new Set(prev);
-      if (next.has(folderPath)) next.delete(folderPath);
-      else next.add(folderPath);
-      return next;
-    });
-  }, []);
+  const handleToggleExpand = useCallback(
+    async (node: DirectoryNode) => {
+      const folderPath = node.path;
+      const isExpanded = expandedPaths.has(folderPath);
+      if (isExpanded) {
+        setExpandedPaths((prev) => {
+          const next = new Set(prev);
+          next.delete(folderPath);
+          return next;
+        });
+        return;
+      }
+
+      setExpandedPaths((prev) => {
+        const next = new Set(prev);
+        next.add(folderPath);
+        return next;
+      });
+
+      const needsFetch = node.children.length === 0 && (node.hasChildren ?? false);
+      if (needsFetch) {
+        setLoadingPaths((prev) => new Set(prev).add(folderPath));
+        try {
+          const children = await api.getFolderChildren(folderPath, config.dirSortOrder);
+          setTreeRoot((prevRoot) => (prevRoot ? attachChildren(prevRoot, folderPath, children) : prevRoot));
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Unable to expand folder');
+        } finally {
+          setLoadingPaths((prev) => {
+            const next = new Set(prev);
+            next.delete(folderPath);
+            return next;
+          });
+        }
+      }
+    },
+    [expandedPaths, config.dirSortOrder, showToast]
+  );
 
   const handleSortOrderChange = useCallback(
     async (sort: DirectorySortOrder) => {
@@ -311,17 +356,26 @@ export default function App() {
 
   const handleSaveConfig = useCallback(
     async (next: AppConfig) => {
+      const pathChanged = next.libraryPath !== config.libraryPath;
       const saved = await api.saveConfig(next);
       setConfig(saved);
-      const root = await refreshTree(saved.dirSortOrder);
-      setExpandedPaths(new Set(collectAllPaths(root)));
+      clearImageDataCache();
       setCacheVersion((v) => v + 1);
-      if (!isRecycleBinSelected) {
+      const root = await refreshTree(saved.dirSortOrder);
+      if (pathChanged) {
+        setExpandedPaths(new Set(['']));
+        const target = findFirstFolderWithPhotos(root) ?? '';
+        setIsRecycleBinSelected(false);
+        setSelectedFolder(target);
+        setRatingFilter('all');
+        setSelectedIndex(0);
+        await loadFolder(target, 'all');
+      } else if (!isRecycleBinSelected) {
         await loadFolder(selectedFolder, ratingFilter);
       }
       showToast('Settings saved');
     },
-    [refreshTree, loadFolder, isRecycleBinSelected, selectedFolder, ratingFilter, showToast]
+    [config.libraryPath, refreshTree, loadFolder, isRecycleBinSelected, selectedFolder, ratingFilter, showToast]
   );
 
   // Global keyboard shortcuts for ultra-fast photo triage
@@ -487,6 +541,7 @@ export default function App() {
             isRecycleBinSelected={isRecycleBinSelected}
             recycleBinCount={recycleBinCount}
             expandedPaths={expandedPaths}
+            loadingPaths={loadingPaths}
             sortOrder={config.dirSortOrder}
             onToggleExpand={handleToggleExpand}
             onSelectFolder={handleSelectFolder}

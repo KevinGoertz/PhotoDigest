@@ -33,6 +33,46 @@ function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>
 const dataUrlCache = new Map<string, string>();
 const MAX_CACHE_ENTRIES = 120;
 
+// Priority concurrency limiter so large folders fill in smoothly without saturating CPU/disk
+const MAX_CONCURRENT_IMAGE_LOADS = 4;
+let activeImageLoads = 0;
+interface QueuedLoad {
+  run: () => void;
+  highPriority: boolean;
+}
+const imageLoadQueue: QueuedLoad[] = [];
+const inFlightLoads = new Map<string, Promise<string>>();
+
+function pumpImageQueue(): void {
+  while (activeImageLoads < MAX_CONCURRENT_IMAGE_LOADS && imageLoadQueue.length > 0) {
+    const next = imageLoadQueue.shift()!;
+    activeImageLoads++;
+    next.run();
+  }
+}
+
+function enqueueImageLoad(highPriority: boolean, task: () => Promise<string>): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const item: QueuedLoad = {
+      highPriority,
+      run: () => {
+        task()
+          .then(resolve, reject)
+          .finally(() => {
+            activeImageLoads--;
+            pumpImageQueue();
+          });
+      },
+    };
+    if (highPriority) {
+      imageLoadQueue.unshift(item);
+    } else {
+      imageLoadQueue.push(item);
+    }
+    pumpImageQueue();
+  });
+}
+
 function cacheDataUrl(key: string, value: string): string {
   if (dataUrlCache.has(key)) {
     dataUrlCache.delete(key);
@@ -47,6 +87,7 @@ function cacheDataUrl(key: string, value: string): string {
 
 export function clearImageDataCache(): void {
   dataUrlCache.clear();
+  imageLoadQueue.length = 0;
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -90,6 +131,16 @@ export const api = {
     return requestJson(`/api/tree${q}`);
   },
 
+  getFolderChildren(folder: string, sort?: DirectorySortOrder): Promise<DirectoryNode[]> {
+    if (isTauriRuntime()) return tauriInvoke('list_folder_children', { folder, sort: sort ?? null });
+    const q = new URLSearchParams({ folder });
+    if (sort) q.set('sort', sort);
+    return requestJson(`/api/tree/children?${q.toString()}`).then((r: unknown) => {
+      const data = r as { children: DirectoryNode[] };
+      return data.children;
+    });
+  },
+
   getFolderPhotos(
     folder: string,
     rating: RatingFilter
@@ -130,12 +181,24 @@ export const api = {
     const key = `${folder}|${fileName}|${variant}|${cacheKey ?? 0}`;
     const hit = dataUrlCache.get(key);
     if (hit) return hit;
-    const dataUrl = await tauriInvoke<string>('get_photo_data_url', {
-      folder,
-      fileName,
-      variant,
+
+    const existing = inFlightLoads.get(key);
+    if (existing) return existing;
+
+    const highPriority = variant === 'view' || variant === 'original';
+    const promise = enqueueImageLoad(highPriority, async () => {
+      const dataUrl = await tauriInvoke<string>('get_photo_data_url', {
+        folder,
+        fileName,
+        variant,
+      });
+      return cacheDataUrl(key, dataUrl);
+    }).finally(() => {
+      inFlightLoads.delete(key);
     });
-    return cacheDataUrl(key, dataUrl);
+
+    inFlightLoads.set(key, promise);
+    return promise;
   },
 
   async resolveRecycleBinSrc(recycleId: string): Promise<string> {
@@ -145,8 +208,11 @@ export const api = {
     const key = `bin|${recycleId}`;
     const hit = dataUrlCache.get(key);
     if (hit) return hit;
-    const dataUrl = await tauriInvoke<string>('get_recycle_bin_data_url', { recycleId });
-    return cacheDataUrl(key, dataUrl);
+    const dataUrl = await enqueueImageLoad(false, async () => {
+      const url = await tauriInvoke<string>('get_recycle_bin_data_url', { recycleId });
+      return cacheDataUrl(key, url);
+    });
+    return dataUrl;
   },
 
   ratePhoto(

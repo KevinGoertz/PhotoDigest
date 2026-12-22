@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Per-directory SQLite cache (`image_cache.db`) powered by rusqlite + image crate.
-// Uses single-file DELETE journal mode so every directory contains exactly one `image_cache.db`.
+// Designed to NEVER block the UI thread:
+//   - Per-directory Mutex + SQLite busy_timeout prevent lock contention across worker threads.
+//   - Listing a folder only reads filenames + cached metadata (zero pixel decoding upfront).
+//   - Thumbnail/preview blobs are generated lazily on demand when a photo is viewed, then persisted.
+//   - Single-file DELETE journal mode ensures one clean `image_cache.db` per directory.
 
 use crate::exif::{read_exif_metadata, ExifMetadata};
 use image::codecs::jpeg::JpegEncoder;
@@ -10,8 +14,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const CACHE_DB_FILENAME: &str = "image_cache.db";
 const SMALL_THUMB_MAX_EDGE: u32 = 360;
@@ -45,6 +50,19 @@ pub struct DirectoryCacheStats {
     pub cache_max_edge: Option<u32>,
     pub target_max_edge: u32,
     pub last_synced_at: Option<i64>,
+}
+
+fn dir_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_dir_lock(dir_path: &Path) -> Arc<Mutex<()>> {
+    let mut map = dir_locks().lock().unwrap_or_else(|e| e.into_inner());
+    let key = dir_path.to_path_buf();
+    map.entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
 }
 
 fn now_ms() -> i64 {
@@ -98,6 +116,7 @@ pub fn list_image_files_on_disk(dir_path: &Path) -> Vec<String> {
 fn open_db(dir_path: &Path, directory_label: &str) -> Result<Connection, String> {
     let db_path = dir_path.join(CACHE_DB_FILENAME);
     let conn = Connection::open(&db_path).map_err(|e| format!("Failed opening cache DB: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_secs(10));
     conn.execute_batch(
         "PRAGMA journal_mode = DELETE;
          CREATE TABLE IF NOT EXISTS images (
@@ -121,17 +140,25 @@ fn open_db(dir_path: &Path, directory_label: &str) -> Result<Connection, String>
     )
     .map_err(|e| format!("Failed initializing cache schema: {e}"))?;
 
-    conn.execute(
+    let _ = conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
         params![SCHEMA_VERSION],
-    )
-    .map_err(|e| format!("Failed writing cache meta: {e}"))?;
-    conn.execute(
+    );
+    let _ = conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES('directory_path', ?1)",
         params![directory_label],
-    )
-    .map_err(|e| format!("Failed writing cache meta: {e}"))?;
+    );
     Ok(conn)
+}
+
+fn open_db_readonly_if_exists(dir_path: &Path) -> Option<Connection> {
+    let db_path = dir_path.join(CACHE_DB_FILENAME);
+    if !db_path.exists() {
+        return None;
+    }
+    let conn = Connection::open(&db_path).ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(10));
+    Some(conn)
 }
 
 pub fn encode_resized_jpeg(img: &DynamicImage, max_edge: u32, quality: u8) -> Result<Vec<u8>, String> {
@@ -154,6 +181,95 @@ pub fn encode_resized_jpeg(img: &DynamicImage, max_edge: u32, quality: u8) -> Re
         )
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
     Ok(out)
+}
+
+/// Fast non-decoding folder listing:
+/// Returns all supported photos on disk immediately using cached metadata when fresh,
+/// and reading only lightweight EXIF/file-stat headers for uncached files.
+/// Heavy thumbnail/preview resizing happens lazily per image in `get_cached_thumbnail_blob`.
+pub fn list_folder_fast(
+    dir_path: &Path,
+    _directory_label: &str,
+    target_max_edge: u32,
+) -> Result<(Vec<CachedImageRecord>, u64), String> {
+    let disk_files = list_image_files_on_disk(dir_path);
+    let db_path = dir_path.join(CACHE_DB_FILENAME);
+
+    let mut cached_map: HashMap<String, CachedImageRecord> = HashMap::new();
+    if let Some(conn) = open_db_readonly_if_exists(dir_path) {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT file_name, file_size, modified_at, rating, width, height,
+                    date_taken, exif_json, cache_max_edge, updated_at
+             FROM images",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                let exif_str: String = row.get(7)?;
+                let rating_val: i64 = row.get(3)?;
+                let exif: ExifMetadata = serde_json::from_str(&exif_str).unwrap_or(ExifMetadata {
+                    rating: rating_val as u8,
+                    ..Default::default()
+                });
+                Ok(CachedImageRecord {
+                    file_name: row.get(0)?,
+                    file_size: row.get::<_, i64>(1)? as u64,
+                    modified_at: row.get(2)?,
+                    rating: rating_val as u8,
+                    width: row.get(4)?,
+                    height: row.get(5)?,
+                    date_taken: row.get(6)?,
+                    exif,
+                    cache_max_edge: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            }) {
+                for r in rows.flatten() {
+                    cached_map.insert(r.file_name.clone(), r);
+                }
+            }
+        }
+    }
+
+    let mut records = Vec::with_capacity(disk_files.len());
+    for file_name in disk_files {
+        let full_path = dir_path.join(&file_name);
+        let Ok(meta) = fs::metadata(&full_path) else {
+            continue;
+        };
+        let fsize = meta.len();
+        let mtime = file_mtime_ms(&full_path);
+
+        if let Some(existing) = cached_map.remove(&file_name) {
+            if existing.file_size == fsize && existing.modified_at == mtime {
+                records.push(existing);
+                continue;
+            }
+        }
+
+        // Uncached or modified: read ONLY lightweight EXIF header (no pixel decode!)
+        let (width, height) = image::image_dimensions(&full_path).unwrap_or((0, 0));
+        let exif = read_exif_metadata(&full_path);
+        let date_taken = exif.date_time_original.clone().unwrap_or_else(|| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(mtime)
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_default()
+        });
+
+        records.push(CachedImageRecord {
+            file_name,
+            file_size: fsize,
+            modified_at: mtime,
+            rating: exif.rating,
+            width,
+            height,
+            date_taken,
+            exif,
+            cache_max_edge: target_max_edge,
+            updated_at: mtime,
+        });
+    }
+
+    let db_size_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    Ok((records, db_size_bytes))
 }
 
 fn generate_entry_data(
@@ -189,6 +305,8 @@ fn generate_entry_data(
     ))
 }
 
+/// Full synchronous rebuild for an explicit user-triggered "Rebuild Cache" action
+/// or restoring a deleted photo into its folder cache.
 pub fn sync_directory_cache(
     dir_path: &Path,
     directory_label: &str,
@@ -196,6 +314,9 @@ pub fn sync_directory_cache(
     quality: u8,
     force_rebuild: bool,
 ) -> Result<(Vec<CachedImageRecord>, u64, usize), String> {
+    let lock = get_dir_lock(dir_path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
     let conn = open_db(dir_path, directory_label)?;
     if force_rebuild {
         conn.execute("DELETE FROM images", [])
@@ -293,49 +414,13 @@ pub fn sync_directory_cache(
         );
     }
 
-    let mut records = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT file_name, file_size, modified_at, rating, width, height,
-                        date_taken, exif_json, cache_max_edge, updated_at
-                 FROM images ORDER BY file_name COLLATE NOCASE ASC",
-            )
-            .map_err(|e| format!("List query failed: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let exif_str: String = row.get(7)?;
-                let rating_val: i64 = row.get(3)?;
-                let exif: ExifMetadata = serde_json::from_str(&exif_str).unwrap_or(ExifMetadata {
-                    rating: rating_val as u8,
-                    ..Default::default()
-                });
-                Ok(CachedImageRecord {
-                    file_name: row.get(0)?,
-                    file_size: row.get::<_, i64>(1)? as u64,
-                    modified_at: row.get(2)?,
-                    rating: rating_val as u8,
-                    width: row.get(4)?,
-                    height: row.get(5)?,
-                    date_taken: row.get(6)?,
-                    exif,
-                    cache_max_edge: row.get(8)?,
-                    updated_at: row.get(9)?,
-                })
-            })
-            .map_err(|e| format!("Row read failed: {e}"))?;
-
-        for r in rows.flatten() {
-            records.push(r);
-        }
-    }
-
-    let db_size_bytes = fs::metadata(dir_path.join(CACHE_DB_FILENAME))
-        .map(|m| m.len())
-        .unwrap_or(0);
+    drop(conn);
+    let (records, db_size_bytes) = list_folder_fast(dir_path, directory_label, max_edge)?;
     Ok((records, db_size_bytes, rebuilt_count))
 }
 
+/// On-demand cached blob lookup & lazy generation:
+/// Check DB first (fast path); decode pixels outside the DB lock so parallel thumbnails stay smooth.
 pub fn get_cached_thumbnail_blob(
     dir_path: &Path,
     directory_label: &str,
@@ -349,59 +434,81 @@ pub fn get_cached_thumbnail_blob(
         return Err(format!("File not found: {file_name}"));
     }
 
-    let conn = open_db(dir_path, directory_label)?;
+    let meta = fs::metadata(&full_path).map_err(|e| format!("Stat failed: {e}"))?;
+    let mtime = file_mtime_ms(&full_path);
     let col = if variant == "small" {
         "thumb_small"
     } else {
         "thumb_view"
     };
-    let sql = format!(
-        "SELECT {col}, cache_max_edge, file_size, modified_at FROM images WHERE file_name = ?1"
-    );
 
-    let meta = fs::metadata(&full_path).map_err(|e| format!("Stat failed: {e}"))?;
-    let mtime = file_mtime_ms(&full_path);
+    // Fast read under per-dir lock
+    {
+        let lock = get_dir_lock(dir_path);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(conn) = open_db_readonly_if_exists(dir_path) {
+            let sql = format!(
+                "SELECT {col}, cache_max_edge, file_size, modified_at FROM images WHERE file_name = ?1"
+            );
+            let cached: Option<(Option<Vec<u8>>, u32, i64, i64)> = conn
+                .query_row(&sql, params![file_name], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .optional()
+                .ok()
+                .flatten();
 
-    let cached: Option<(Option<Vec<u8>>, u32, i64, i64)> = conn
-        .query_row(&sql, params![file_name], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .optional()
-        .map_err(|e| format!("Blob query failed: {e}"))?;
-
-    if let Some((Some(blob), c_edge, c_size, c_mtime)) = cached {
-        if !blob.is_empty()
-            && c_size as u64 == meta.len()
-            && c_mtime == mtime
-            && (variant == "small" || c_edge == max_edge)
-        {
-            return Ok(blob);
+            if let Some((Some(blob), c_edge, c_size, c_mtime)) = cached {
+                if !blob.is_empty()
+                    && c_size as u64 == meta.len()
+                    && c_mtime == mtime
+                    && (variant == "small" || c_edge == max_edge)
+                {
+                    return Ok(blob);
+                }
+            }
         }
     }
 
+    // Cache miss: decode & resize OUTSIDE the DB lock so other reads/writes don't wait!
     let (fsz, mt, exif, w, h, dt, ts, tv) = generate_entry_data(&full_path, max_edge, quality)?;
     let exif_json = serde_json::to_string(&exif).unwrap_or_else(|_| "{}".into());
-    conn.execute(
-        "INSERT OR REPLACE INTO images (
-           file_name, file_size, modified_at, rating, width, height,
-           date_taken, exif_json, thumb_small, thumb_view, cache_max_edge, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        params![
-            file_name,
-            fsz as i64,
-            mt,
-            exif.rating as i64,
-            w,
-            h,
-            dt,
-            exif_json,
-            &ts,
-            &tv,
-            max_edge,
-            now_ms()
-        ],
-    )
-    .map_err(|e| format!("Failed caching thumbnail: {e}"))?;
+
+    // Persist to image_cache.db under per-dir lock
+    {
+        let lock = get_dir_lock(dir_path);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(conn) = open_db(dir_path, directory_label) {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO images (
+                   file_name, file_size, modified_at, rating, width, height,
+                   date_taken, exif_json, thumb_small, thumb_view, cache_max_edge, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    file_name,
+                    fsz as i64,
+                    mt,
+                    exif.rating as i64,
+                    w,
+                    h,
+                    dt,
+                    exif_json,
+                    &ts,
+                    &tv,
+                    max_edge,
+                    now_ms()
+                ],
+            );
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_synced_at', ?1)",
+                params![now_ms().to_string()],
+            );
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('target_max_edge', ?1)",
+                params![max_edge.to_string()],
+            );
+        }
+    }
 
     Ok(if variant == "small" { ts } else { tv })
 }
@@ -418,6 +525,9 @@ pub fn update_cache_rating(
     }
     let meta = fs::metadata(&full_path).map_err(|e| format!("Stat failed: {e}"))?;
     let mtime = file_mtime_ms(&full_path);
+
+    let lock = get_dir_lock(dir_path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let conn = open_db(dir_path, directory_label)?;
     let exif_json = serde_json::to_string(updated_exif).unwrap_or_else(|_| "{}".into());
     conn.execute(
@@ -440,6 +550,8 @@ pub fn remove_cache_entry(dir_path: &Path, directory_label: &str, file_name: &st
     if !db_path.exists() {
         return Ok(());
     }
+    let lock = get_dir_lock(dir_path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let conn = open_db(dir_path, directory_label)?;
     conn.execute("DELETE FROM images WHERE file_name = ?1", params![file_name])
         .map_err(|e| format!("Failed removing cache row: {e}"))?;
@@ -473,6 +585,8 @@ pub fn get_directory_cache_stats(
     }
 
     let db_size_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    let lock = get_dir_lock(dir_path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(conn) = open_db(dir_path, directory_label) else {
         return DirectoryCacheStats {
             folder: directory_label.to_string(),

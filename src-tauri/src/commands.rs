@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Native Tauri 2 command backend for FolioLens on Windows.
+// Every filesystem / SQLite / image command is `async` and executed via
+// `tauri::async_runtime::spawn_blocking` so the WebView2 UI thread NEVER freezes,
+// even when pointed at massive multi-terabyte photo archives.
 
 use crate::cache::{
     encode_resized_jpeg, file_mtime_ms, get_cached_thumbnail_blob, get_directory_cache_stats,
-    list_image_files_on_disk, remove_cache_entry, sync_directory_cache, update_cache_rating,
-    CachedImageRecord, DirectoryCacheStats, CACHE_DB_FILENAME,
+    list_folder_fast, list_image_files_on_disk, remove_cache_entry, sync_directory_cache,
+    update_cache_rating, CachedImageRecord, DirectoryCacheStats, CACHE_DB_FILENAME,
 };
 use crate::exif::{read_exif_metadata, write_exif_rating, ExifMetadata};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -38,6 +41,7 @@ pub struct DirectoryNode {
     pub total_photo_count: usize,
     pub modified_at: i64,
     pub has_cache_db: bool,
+    pub has_children: bool,
     pub children: Vec<DirectoryNode>,
 }
 
@@ -154,6 +158,17 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn should_skip_dir_name(name: &str) -> bool {
+    if name.starts_with('.') || name == RECYCLE_BIN_DIR {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "$recycle.bin" | "system volume information" | "$winreagent" | "recovery" | "msocache"
+    )
 }
 
 fn app_data_dir() -> PathBuf {
@@ -303,87 +318,100 @@ fn sort_nodes(nodes: &mut [DirectoryNode], sort_order: &str) {
         "date-asc" => a.modified_at.cmp(&b.modified_at),
         _ => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
     });
-    for n in nodes.iter_mut() {
-        sort_nodes(&mut n.children, sort_order);
-    }
 }
 
-fn walk_tree(abs_dir: &Path, rel_posix: &str, sort_order: &str) -> DirectoryNode {
-    let modified_at = file_mtime_ms(abs_dir);
-    let photo_count = list_image_files_on_disk(abs_dir).len();
-    let has_cache_db = abs_dir.join(CACHE_DB_FILENAME).exists();
-
-    let mut children = Vec::new();
-    if let Ok(entries) = fs::read_dir(abs_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_dir() {
-                continue;
+fn has_subdirectories(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if !should_skip_dir_name(name) {
+                    return true;
+                }
             }
-            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if name.starts_with('.') || name == RECYCLE_BIN_DIR {
-                continue;
-            }
-            let child_rel = if rel_posix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{rel_posix}/{name}")
-            };
-            children.push(walk_tree(&p, &child_rel, sort_order));
         }
     }
+    false
+}
+
+/// Fast single-level directory listing — never recursively crawls a whole drive!
+fn read_direct_children(abs_dir: &Path, rel_posix: &str, sort_order: &str) -> Vec<DirectoryNode> {
+    let mut children = Vec::new();
+    let Ok(entries) = fs::read_dir(abs_dir) else {
+        return children;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if should_skip_dir_name(name) {
+            continue;
+        }
+        let child_rel = if rel_posix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_posix}/{name}")
+        };
+        let photo_count = list_image_files_on_disk(&p).len();
+        let modified_at = file_mtime_ms(&p);
+        let has_cache_db = p.join(CACHE_DB_FILENAME).exists();
+        let has_children = has_subdirectories(&p);
+
+        children.push(DirectoryNode {
+            name: name.to_string(),
+            path: child_rel,
+            photo_count,
+            total_photo_count: photo_count,
+            modified_at,
+            has_cache_db,
+            has_children,
+            children: Vec::new(),
+        });
+    }
     sort_nodes(&mut children, sort_order);
-    let total_photo_count = photo_count + children.iter().map(|c| c.total_photo_count).sum::<usize>();
-    let name = if rel_posix.is_empty() {
-        abs_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Library Root")
-            .to_string()
-    } else {
-        rel_posix.rsplit('/').next().unwrap_or(rel_posix).to_string()
-    };
-
-    DirectoryNode {
-        name,
-        path: rel_posix.to_string(),
-        photo_count,
-        total_photo_count,
-        modified_at,
-        has_cache_db,
-        children,
-    }
+    children
 }
 
 #[tauri::command]
-pub fn get_config() -> Result<AppConfig, String> {
-    Ok(load_config_inner())
+pub async fn get_config() -> Result<AppConfig, String> {
+    tauri::async_runtime::spawn_blocking(|| Ok(load_config_inner()))
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn save_config(config: AppConfig) -> Result<AppConfig, String> {
-    let lib_path = Path::new(&config.library_path);
-    if !lib_path.exists() || !lib_path.is_dir() {
-        return Err(format!("Directory does not exist: {}", config.library_path));
-    }
-    let sort = match config.dir_sort_order.as_str() {
-        "name-asc" | "name-desc" | "date-desc" | "date-asc" => config.dir_sort_order,
-        _ => "name-asc".into(),
-    };
-    let sanitized = AppConfig {
-        library_path: lib_path.to_string_lossy().to_string(),
-        view_max_edge: config.view_max_edge.clamp(640, 3840),
-        thumb_quality: config.thumb_quality.clamp(50, 98),
-        dir_sort_order: sort,
-        python_rename_script_path: config.python_rename_script_path.trim().to_string(),
-    };
-    ensure_recycle_bin(lib_path)?;
-    let json = serde_json::to_string_pretty(&sanitized)
-        .map_err(|e| format!("Failed serializing config: {e}"))?;
-    fs::write(config_file_path(), json).map_err(|e| format!("Failed saving config: {e}"))?;
-    Ok(sanitized)
+pub async fn save_config(config: AppConfig) -> Result<AppConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let lib_path = Path::new(&config.library_path);
+        if !lib_path.exists() || !lib_path.is_dir() {
+            return Err(format!("Directory does not exist: {}", config.library_path));
+        }
+        let sort = match config.dir_sort_order.as_str() {
+            "name-asc" | "name-desc" | "date-desc" | "date-asc" => config.dir_sort_order,
+            _ => "name-asc".into(),
+        };
+        let sanitized = AppConfig {
+            library_path: lib_path.to_string_lossy().to_string(),
+            view_max_edge: config.view_max_edge.clamp(640, 3840),
+            thumb_quality: config.thumb_quality.clamp(50, 98),
+            dir_sort_order: sort,
+            python_rename_script_path: config.python_rename_script_path.trim().to_string(),
+        };
+        ensure_recycle_bin(lib_path)?;
+        let json = serde_json::to_string_pretty(&sanitized)
+            .map_err(|e| format!("Failed serializing config: {e}"))?;
+        fs::write(config_file_path(), json).map_err(|e| format!("Failed saving config: {e}"))?;
+        Ok(sanitized)
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -398,175 +426,243 @@ pub async fn pick_library_folder(app: tauri::AppHandle) -> Result<Option<String>
     .map_err(|e| format!("Folder dialog failed: {e}"))
 }
 
+/// Returns ONLY the root node + its immediate child folders (instant even on 100,000+ photos!).
 #[tauri::command]
-pub fn list_tree(sort: Option<String>) -> Result<TreeResponse, String> {
-    let cfg = load_config_inner();
-    let sort_order = sort.unwrap_or_else(|| cfg.dir_sort_order.clone());
-    let lib_root = Path::new(&cfg.library_path);
-    let root = walk_tree(lib_root, "", &sort_order);
-    let recycle_bin_count = load_manifest(lib_root).len();
-    Ok(TreeResponse {
-        root,
-        recycle_bin_count,
-        library_path: cfg.library_path,
+pub async fn list_tree(sort: Option<String>) -> Result<TreeResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let sort_order = sort.unwrap_or_else(|| cfg.dir_sort_order.clone());
+        let lib_root = Path::new(&cfg.library_path);
+        let photo_count = list_image_files_on_disk(lib_root).len();
+        let children = read_direct_children(lib_root, "", &sort_order);
+        let has_children = !children.is_empty();
+        let root = DirectoryNode {
+            name: lib_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Library Root")
+                .to_string(),
+            path: String::new(),
+            photo_count,
+            total_photo_count: photo_count,
+            modified_at: file_mtime_ms(lib_root),
+            has_cache_db: lib_root.join(CACHE_DB_FILENAME).exists(),
+            has_children,
+            children,
+        };
+        let recycle_bin_count = load_manifest(lib_root).len();
+        Ok(TreeResponse {
+            root,
+            recycle_bin_count,
+            library_path: cfg.library_path,
+        })
     })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
+/// Lazy-load direct child folders when the user expands a directory in the tree.
 #[tauri::command]
-pub fn list_folder_photos(folder: String, rating: String) -> Result<FolderPhotosResponse, String> {
-    let cfg = load_config_inner();
-    let (abs_dir, rel) = resolve_safe_folder(Path::new(&cfg.library_path), &folder)?;
-    if !abs_dir.exists() || !abs_dir.is_dir() {
-        return Err(format!("Folder not found: {folder}"));
-    }
-    let label = if rel.is_empty() { "/" } else { &rel };
-    let (records, db_size_bytes, rebuilt_count) =
-        sync_directory_cache(&abs_dir, label, cfg.view_max_edge, cfg.thumb_quality, false)?;
-    let total_in_folder = records.len();
+pub async fn list_folder_children(
+    folder: String,
+    sort: Option<String>,
+) -> Result<Vec<DirectoryNode>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let sort_order = sort.unwrap_or_else(|| cfg.dir_sort_order.clone());
+        let (abs_dir, rel) = resolve_safe_folder(Path::new(&cfg.library_path), &folder)?;
+        if !abs_dir.exists() || !abs_dir.is_dir() {
+            return Err(format!("Folder not found: {folder}"));
+        }
+        Ok(read_direct_children(&abs_dir, &rel, &sort_order))
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
+}
 
-    let photos: Vec<CachedImageRecord> = if rating == "unrated" {
-        records.into_iter().filter(|r| r.rating == 0).collect()
-    } else if let Ok(target) = rating.parse::<u8>() {
-        if (1..=5).contains(&target) {
-            records.into_iter().filter(|r| r.rating == target).collect()
+/// Fast non-decoding folder listing: never decodes pixel data upfront!
+/// Thumbnails/previews are generated lazily on demand as each photo is displayed.
+#[tauri::command]
+pub async fn list_folder_photos(
+    folder: String,
+    rating: String,
+) -> Result<FolderPhotosResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let (abs_dir, rel) = resolve_safe_folder(Path::new(&cfg.library_path), &folder)?;
+        if !abs_dir.exists() || !abs_dir.is_dir() {
+            return Err(format!("Folder not found: {folder}"));
+        }
+        let label = if rel.is_empty() { "/" } else { &rel };
+        let (records, db_size_bytes) = list_folder_fast(&abs_dir, label, cfg.view_max_edge)?;
+        let total_in_folder = records.len();
+
+        let photos: Vec<CachedImageRecord> = if rating == "unrated" {
+            records.into_iter().filter(|r| r.rating == 0).collect()
+        } else if let Ok(target) = rating.parse::<u8>() {
+            if (1..=5).contains(&target) {
+                records.into_iter().filter(|r| r.rating == target).collect()
+            } else {
+                records
+            }
         } else {
             records
-        }
-    } else {
-        records
-    };
-
-    Ok(FolderPhotosResponse {
-        folder: rel,
-        photos,
-        total_in_folder,
-        db_size_bytes,
-        rebuilt_count,
-        cache_max_edge: cfg.view_max_edge,
-    })
-}
-
-#[tauri::command]
-pub fn get_photo_data_url(folder: String, file_name: String, variant: String) -> Result<String, String> {
-    let cfg = load_config_inner();
-    let (abs_dir, abs_file, rel) =
-        resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
-    if !abs_file.exists() {
-        return Err(format!("File not found: {file_name}"));
-    }
-
-    if variant == "original" {
-        let bytes = fs::read(&abs_file).map_err(|e| format!("Failed reading image: {e}"))?;
-        let ext = abs_file
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("jpg")
-            .to_ascii_lowercase();
-        let mime = match ext.as_str() {
-            "png" => "image/png",
-            "webp" => "image/webp",
-            _ => "image/jpeg",
         };
-        return Ok(format!("data:{mime};base64,{}", BASE64.encode(&bytes)));
-    }
 
-    let label = if rel.is_empty() { "/" } else { &rel };
-    let v = if variant == "small" { "small" } else { "view" };
-    let blob = get_cached_thumbnail_blob(
-        &abs_dir,
-        label,
-        &file_name,
-        v,
-        cfg.view_max_edge,
-        cfg.thumb_quality,
-    )?;
-    Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)))
-}
-
-#[tauri::command]
-pub fn rate_photo(folder: String, file_name: String, rating: u8) -> Result<RateResponse, String> {
-    let cfg = load_config_inner();
-    let (abs_dir, abs_file, rel) =
-        resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
-    if !abs_file.exists() {
-        return Err(format!("File not found: {file_name}"));
-    }
-    let before = read_exif_metadata(&abs_file);
-    let clamped = rating.min(5);
-    let updated = write_exif_rating(&abs_file, clamped)?;
-    let label = if rel.is_empty() { "/" } else { &rel };
-    update_cache_rating(&abs_dir, label, &file_name, &updated)?;
-
-    let ts = now_ms();
-    let undo_action = push_undo_action(UndoAction {
-        id: format!("{ts}-r"),
-        action_type: "rate".into(),
-        folder: rel,
-        file_name,
-        previous_rating: before.rating,
-        new_rating: Some(clamped),
-        recycle_id: None,
-        timestamp: ts,
-    });
-
-    Ok(RateResponse {
-        exif: updated,
-        previous_rating: before.rating,
-        undo_action,
+        Ok(FolderPhotosResponse {
+            folder: rel,
+            photos,
+            total_in_folder,
+            db_size_bytes,
+            rebuilt_count: 0,
+            cache_max_edge: cfg.view_max_edge,
+        })
     })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_photo(folder: String, file_name: String) -> Result<DeleteResponse, String> {
-    let cfg = load_config_inner();
-    let lib_root = Path::new(&cfg.library_path);
-    let (abs_dir, abs_file, rel) = resolve_safe_file(lib_root, &folder, &file_name)?;
-    if !abs_file.exists() {
-        return Err(format!("File not found: {file_name}"));
-    }
+pub async fn get_photo_data_url(
+    folder: String,
+    file_name: String,
+    variant: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let (abs_dir, abs_file, rel) =
+            resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
+        if !abs_file.exists() {
+            return Err(format!("File not found: {file_name}"));
+        }
 
-    let file_size = fs::metadata(&abs_file).map(|m| m.len()).unwrap_or(0);
-    let before = read_exif_metadata(&abs_file);
-    let bin = ensure_recycle_bin(lib_root)?;
-    let ts = now_ms();
-    let recycle_id = format!("{ts}_{}", std::process::id());
-    let stored_file_name = format!("{recycle_id}__{file_name}");
-    let dest = bin.join(&stored_file_name);
+        if variant == "original" {
+            let bytes = fs::read(&abs_file).map_err(|e| format!("Failed reading image: {e}"))?;
+            let ext = abs_file
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("jpg")
+                .to_ascii_lowercase();
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                _ => "image/jpeg",
+            };
+            return Ok(format!("data:{mime};base64,{}", BASE64.encode(&bytes)));
+        }
 
-    fs::rename(&abs_file, &dest).or_else(|_| {
-        fs::copy(&abs_file, &dest).map_err(|e| format!("Copy to recycle bin failed: {e}"))?;
-        fs::remove_file(&abs_file).map_err(|e| format!("Remove original failed: {e}"))
-    })?;
+        let label = if rel.is_empty() { "/" } else { &rel };
+        let v = if variant == "small" { "small" } else { "view" };
+        let blob = get_cached_thumbnail_blob(
+            &abs_dir,
+            label,
+            &file_name,
+            v,
+            cfg.view_max_edge,
+            cfg.thumb_quality,
+        )?;
+        Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)))
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
+}
 
-    let label = if rel.is_empty() { "/" } else { &rel };
-    remove_cache_entry(&abs_dir, label, &file_name)?;
+#[tauri::command]
+pub async fn rate_photo(
+    folder: String,
+    file_name: String,
+    rating: u8,
+) -> Result<RateResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let (abs_dir, abs_file, rel) =
+            resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
+        if !abs_file.exists() {
+            return Err(format!("File not found: {file_name}"));
+        }
+        let before = read_exif_metadata(&abs_file);
+        let clamped = rating.min(5);
+        let updated = write_exif_rating(&abs_file, clamped)?;
+        let label = if rel.is_empty() { "/" } else { &rel };
+        let _ = update_cache_rating(&abs_dir, label, &file_name, &updated);
 
-    let entry = RecycleBinEntry {
-        recycle_id: recycle_id.clone(),
-        stored_file_name,
-        original_folder: rel.clone(),
-        original_file_name: file_name.clone(),
-        previous_rating: before.rating,
-        deleted_at: ts,
-        file_size,
-    };
+        let ts = now_ms();
+        let undo_action = push_undo_action(UndoAction {
+            id: format!("{ts}-r"),
+            action_type: "rate".into(),
+            folder: rel,
+            file_name,
+            previous_rating: before.rating,
+            new_rating: Some(clamped),
+            recycle_id: None,
+            timestamp: ts,
+        });
 
-    let mut manifest = load_manifest(lib_root);
-    manifest.insert(0, entry.clone());
-    save_manifest(lib_root, &manifest)?;
+        Ok(RateResponse {
+            exif: updated,
+            previous_rating: before.rating,
+            undo_action,
+        })
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
+}
 
-    let undo_action = push_undo_action(UndoAction {
-        id: format!("{ts}-d"),
-        action_type: "delete".into(),
-        folder: rel,
-        file_name,
-        previous_rating: before.rating,
-        new_rating: None,
-        recycle_id: Some(recycle_id),
-        timestamp: ts,
-    });
+#[tauri::command]
+pub async fn delete_photo(folder: String, file_name: String) -> Result<DeleteResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let lib_root = Path::new(&cfg.library_path);
+        let (abs_dir, abs_file, rel) = resolve_safe_file(lib_root, &folder, &file_name)?;
+        if !abs_file.exists() {
+            return Err(format!("File not found: {file_name}"));
+        }
 
-    Ok(DeleteResponse { entry, undo_action })
+        let file_size = fs::metadata(&abs_file).map(|m| m.len()).unwrap_or(0);
+        let before = read_exif_metadata(&abs_file);
+        let bin = ensure_recycle_bin(lib_root)?;
+        let ts = now_ms();
+        let recycle_id = format!("{ts}_{}", std::process::id());
+        let stored_file_name = format!("{recycle_id}__{file_name}");
+        let dest = bin.join(&stored_file_name);
+
+        fs::rename(&abs_file, &dest).or_else(|_| {
+            fs::copy(&abs_file, &dest).map_err(|e| format!("Copy to recycle bin failed: {e}"))?;
+            fs::remove_file(&abs_file).map_err(|e| format!("Remove original failed: {e}"))
+        })?;
+
+        let label = if rel.is_empty() { "/" } else { &rel };
+        let _ = remove_cache_entry(&abs_dir, label, &file_name);
+
+        let entry = RecycleBinEntry {
+            recycle_id: recycle_id.clone(),
+            stored_file_name,
+            original_folder: rel.clone(),
+            original_file_name: file_name.clone(),
+            previous_rating: before.rating,
+            deleted_at: ts,
+            file_size,
+        };
+
+        let mut manifest = load_manifest(lib_root);
+        manifest.insert(0, entry.clone());
+        save_manifest(lib_root, &manifest)?;
+
+        let undo_action = push_undo_action(UndoAction {
+            id: format!("{ts}-d"),
+            action_type: "delete".into(),
+            folder: rel,
+            file_name,
+            previous_rating: before.rating,
+            new_rating: None,
+            recycle_id: Some(recycle_id),
+            timestamp: ts,
+        });
+
+        Ok(DeleteResponse { entry, undo_action })
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 fn restore_inner(recycle_id: &str) -> Result<RestoreResponse, String> {
@@ -603,9 +699,7 @@ fn restore_inner(recycle_id: &str) -> Result<RestoreResponse, String> {
     })?;
     save_manifest(lib_root, &manifest)?;
 
-    let label = if rel.is_empty() { "/" } else { &rel };
-    let _ = sync_directory_cache(&target_dir, label, cfg.view_max_edge, cfg.thumb_quality, false);
-
+    // Lazily let the restored file cache when displayed instead of stalling
     Ok(RestoreResponse {
         folder: rel,
         file_name: restored_name,
@@ -613,132 +707,158 @@ fn restore_inner(recycle_id: &str) -> Result<RestoreResponse, String> {
 }
 
 #[tauri::command]
-pub fn undo_last_action() -> Result<UndoResponse, String> {
-    let mut stack = load_undo_stack();
-    let Some(action) = stack.pop() else {
-        return Ok(UndoResponse {
-            empty: true,
-            action: None,
-            folder: None,
-            file_name: None,
-            restored_rating: None,
-            remaining_undo: Some(0),
-        });
-    };
-    save_undo_stack(&stack);
-    let cfg = load_config_inner();
-
-    if action.action_type == "rate" {
-        let (abs_dir, abs_file, rel) =
-            resolve_safe_file(Path::new(&cfg.library_path), &action.folder, &action.file_name)?;
-        if !abs_file.exists() {
-            return Err(format!("Cannot revert rating: {} not found", action.file_name));
-        }
-        let reverted = write_exif_rating(&abs_file, action.previous_rating)?;
-        let label = if rel.is_empty() { "/" } else { &rel };
-        update_cache_rating(&abs_dir, label, &action.file_name, &reverted)?;
-        Ok(UndoResponse {
-            empty: false,
-            folder: Some(rel),
-            file_name: Some(action.file_name.clone()),
-            restored_rating: Some(action.previous_rating),
-            remaining_undo: Some(stack.len()),
-            action: Some(action),
-        })
-    } else {
-        let Some(ref rid) = action.recycle_id else {
-            return Err("Missing recycle bin reference".into());
+pub async fn undo_last_action() -> Result<UndoResponse, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut stack = load_undo_stack();
+        let Some(action) = stack.pop() else {
+            return Ok(UndoResponse {
+                empty: true,
+                action: None,
+                folder: None,
+                file_name: None,
+                restored_rating: None,
+                remaining_undo: Some(0),
+            });
         };
-        let restored = restore_inner(rid)?;
-        Ok(UndoResponse {
-            empty: false,
-            folder: Some(restored.folder),
-            file_name: Some(restored.file_name),
-            restored_rating: Some(action.previous_rating),
-            remaining_undo: Some(stack.len()),
-            action: Some(action),
-        })
-    }
-}
+        save_undo_stack(&stack);
+        let cfg = load_config_inner();
 
-#[tauri::command]
-pub fn get_undo_history() -> Result<UndoHistoryResponse, String> {
-    let stack = load_undo_stack();
-    Ok(UndoHistoryResponse {
-        count: stack.len(),
-        top: stack.last().cloned(),
+        if action.action_type == "rate" {
+            let (abs_dir, abs_file, rel) =
+                resolve_safe_file(Path::new(&cfg.library_path), &action.folder, &action.file_name)?;
+            if !abs_file.exists() {
+                return Err(format!("Cannot revert rating: {} not found", action.file_name));
+            }
+            let reverted = write_exif_rating(&abs_file, action.previous_rating)?;
+            let label = if rel.is_empty() { "/" } else { &rel };
+            let _ = update_cache_rating(&abs_dir, label, &action.file_name, &reverted);
+            Ok(UndoResponse {
+                empty: false,
+                folder: Some(rel),
+                file_name: Some(action.file_name.clone()),
+                restored_rating: Some(action.previous_rating),
+                remaining_undo: Some(stack.len()),
+                action: Some(action),
+            })
+        } else {
+            let Some(ref rid) = action.recycle_id else {
+                return Err("Missing recycle bin reference".into());
+            };
+            let restored = restore_inner(rid)?;
+            Ok(UndoResponse {
+                empty: false,
+                folder: Some(restored.folder),
+                file_name: Some(restored.file_name),
+                restored_rating: Some(action.previous_rating),
+                remaining_undo: Some(stack.len()),
+                action: Some(action),
+            })
+        }
     })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn list_recycle_bin() -> Result<Vec<RecycleBinEntry>, String> {
-    let cfg = load_config_inner();
-    let lib_root = Path::new(&cfg.library_path);
-    let bin = ensure_recycle_bin(lib_root)?;
-    let items = load_manifest(lib_root)
-        .into_iter()
-        .filter(|e| bin.join(&e.stored_file_name).exists())
-        .collect();
-    Ok(items)
+pub async fn get_undo_history() -> Result<UndoHistoryResponse, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let stack = load_undo_stack();
+        Ok(UndoHistoryResponse {
+            count: stack.len(),
+            top: stack.last().cloned(),
+        })
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_recycle_bin_data_url(recycle_id: String) -> Result<String, String> {
-    let cfg = load_config_inner();
-    let lib_root = Path::new(&cfg.library_path);
-    let bin = ensure_recycle_bin(lib_root)?;
-    let entry = load_manifest(lib_root)
-        .into_iter()
-        .find(|e| e.recycle_id == recycle_id)
-        .ok_or_else(|| "Recycle bin entry not found".to_string())?;
-    let full = bin.join(&entry.stored_file_name);
-    let img = image::open(&full).map_err(|e| format!("Failed opening image: {e}"))?;
-    let bytes = encode_resized_jpeg(&img, 360, 78)?;
-    Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&bytes)))
+pub async fn list_recycle_bin() -> Result<Vec<RecycleBinEntry>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = load_config_inner();
+        let lib_root = Path::new(&cfg.library_path);
+        let bin = ensure_recycle_bin(lib_root)?;
+        let items = load_manifest(lib_root)
+            .into_iter()
+            .filter(|e| bin.join(&e.stored_file_name).exists())
+            .collect();
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn restore_from_recycle_bin(recycle_id: String) -> Result<RestoreResponse, String> {
-    restore_inner(&recycle_id)
-}
-
-#[tauri::command]
-pub fn delete_recycle_bin_permanently(recycle_id: String) -> Result<(), String> {
-    let cfg = load_config_inner();
-    let lib_root = Path::new(&cfg.library_path);
-    let bin = ensure_recycle_bin(lib_root)?;
-    let mut manifest = load_manifest(lib_root);
-    if let Some(idx) = manifest.iter().position(|e| e.recycle_id == recycle_id) {
-        let entry = manifest.remove(idx);
+pub async fn get_recycle_bin_data_url(recycle_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let lib_root = Path::new(&cfg.library_path);
+        let bin = ensure_recycle_bin(lib_root)?;
+        let entry = load_manifest(lib_root)
+            .into_iter()
+            .find(|e| e.recycle_id == recycle_id)
+            .ok_or_else(|| "Recycle bin entry not found".to_string())?;
         let full = bin.join(&entry.stored_file_name);
-        if full.exists() {
-            let _ = fs::remove_file(full);
-        }
-        save_manifest(lib_root, &manifest)?;
-    }
-    Ok(())
+        let img = image::open(&full).map_err(|e| format!("Failed opening image: {e}"))?;
+        let bytes = encode_resized_jpeg(&img, 360, 78)?;
+        Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&bytes)))
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn empty_recycle_bin() -> Result<usize, String> {
-    let cfg = load_config_inner();
-    let lib_root = Path::new(&cfg.library_path);
-    let bin = ensure_recycle_bin(lib_root)?;
-    let manifest = load_manifest(lib_root);
-    let mut deleted = 0usize;
-    for entry in &manifest {
-        let full = bin.join(&entry.stored_file_name);
-        if full.exists() && fs::remove_file(full).is_ok() {
-            deleted += 1;
+pub async fn restore_from_recycle_bin(recycle_id: String) -> Result<RestoreResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || restore_inner(&recycle_id))
+        .await
+        .map_err(|e| format!("Task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_recycle_bin_permanently(recycle_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let lib_root = Path::new(&cfg.library_path);
+        let bin = ensure_recycle_bin(lib_root)?;
+        let mut manifest = load_manifest(lib_root);
+        if let Some(idx) = manifest.iter().position(|e| e.recycle_id == recycle_id) {
+            let entry = manifest.remove(idx);
+            let full = bin.join(&entry.stored_file_name);
+            if full.exists() {
+                let _ = fs::remove_file(full);
+            }
+            save_manifest(lib_root, &manifest)?;
         }
-    }
-    save_manifest(lib_root, &[])?;
-    let remaining: Vec<UndoAction> = load_undo_stack()
-        .into_iter()
-        .filter(|a| a.action_type != "delete")
-        .collect();
-    save_undo_stack(&remaining);
-    Ok(deleted)
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn empty_recycle_bin() -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = load_config_inner();
+        let lib_root = Path::new(&cfg.library_path);
+        let bin = ensure_recycle_bin(lib_root)?;
+        let manifest = load_manifest(lib_root);
+        let mut deleted = 0usize;
+        for entry in &manifest {
+            let full = bin.join(&entry.stored_file_name);
+            if full.exists() && fs::remove_file(full).is_ok() {
+                deleted += 1;
+            }
+        }
+        save_manifest(lib_root, &[])?;
+        let remaining: Vec<UndoAction> = load_undo_stack()
+            .into_iter()
+            .filter(|a| a.action_type != "delete")
+            .collect();
+        save_undo_stack(&remaining);
+        Ok(deleted)
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 fn collect_cache_stats(dir: &Path, rel: &str, max_edge: u32, out: &mut Vec<DirectoryCacheStats>) {
@@ -757,7 +877,7 @@ fn collect_cache_stats(dir: &Path, rel: &str, max_edge: u32, out: &mut Vec<Direc
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if name.starts_with('.') || name == RECYCLE_BIN_DIR {
+            if should_skip_dir_name(name) {
                 continue;
             }
             let child_rel = if rel.is_empty() {
@@ -771,17 +891,21 @@ fn collect_cache_stats(dir: &Path, rel: &str, max_edge: u32, out: &mut Vec<Direc
 }
 
 #[tauri::command]
-pub fn get_cache_stats(folder: Option<String>) -> Result<Vec<DirectoryCacheStats>, String> {
-    let cfg = load_config_inner();
-    let lib_root = Path::new(&cfg.library_path);
-    if let Some(f) = folder {
-        let (abs, rel) = resolve_safe_folder(lib_root, &f)?;
-        let label = if rel.is_empty() { "/" } else { &rel };
-        return Ok(vec![get_directory_cache_stats(&abs, label, cfg.view_max_edge)]);
-    }
-    let mut out = Vec::new();
-    collect_cache_stats(lib_root, "", cfg.view_max_edge, &mut out);
-    Ok(out)
+pub async fn get_cache_stats(folder: Option<String>) -> Result<Vec<DirectoryCacheStats>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let lib_root = Path::new(&cfg.library_path);
+        if let Some(f) = folder {
+            let (abs, rel) = resolve_safe_folder(lib_root, &f)?;
+            let label = if rel.is_empty() { "/" } else { &rel };
+            return Ok(vec![get_directory_cache_stats(&abs, label, cfg.view_max_edge)]);
+        }
+        let mut out = Vec::new();
+        collect_cache_stats(lib_root, "", cfg.view_max_edge, &mut out);
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 fn rebuild_all_recursive(
@@ -809,7 +933,7 @@ fn rebuild_all_recursive(
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if name.starts_with('.') || name == RECYCLE_BIN_DIR {
+            if should_skip_dir_name(name) {
                 continue;
             }
             let child_rel = if rel.is_empty() {
@@ -823,37 +947,41 @@ fn rebuild_all_recursive(
 }
 
 #[tauri::command]
-pub fn rebuild_cache(folder: Option<String>) -> Result<RebuildResponse, String> {
-    let cfg = load_config_inner();
-    let lib_root = Path::new(&cfg.library_path);
-    if let Some(f) = folder {
-        let (abs, rel) = resolve_safe_folder(lib_root, &f)?;
-        let label = if rel.is_empty() { "/" } else { &rel };
-        let (_, _, count) =
-            sync_directory_cache(&abs, label, cfg.view_max_edge, cfg.thumb_quality, true)?;
-        return Ok(RebuildResponse {
-            folders_rebuilt: 1,
-            photos_rebuilt: count,
-        });
-    }
-    let mut folders_rebuilt = 0usize;
-    let mut photos_rebuilt = 0usize;
-    rebuild_all_recursive(
-        lib_root,
-        "",
-        cfg.view_max_edge,
-        cfg.thumb_quality,
-        &mut folders_rebuilt,
-        &mut photos_rebuilt,
-    );
-    Ok(RebuildResponse {
-        folders_rebuilt,
-        photos_rebuilt,
+pub async fn rebuild_cache(folder: Option<String>) -> Result<RebuildResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let lib_root = Path::new(&cfg.library_path);
+        if let Some(f) = folder {
+            let (abs, rel) = resolve_safe_folder(lib_root, &f)?;
+            let label = if rel.is_empty() { "/" } else { &rel };
+            let (_, _, count) =
+                sync_directory_cache(&abs, label, cfg.view_max_edge, cfg.thumb_quality, true)?;
+            return Ok(RebuildResponse {
+                folders_rebuilt: 1,
+                photos_rebuilt: count,
+            });
+        }
+        let mut folders_rebuilt = 0usize;
+        let mut photos_rebuilt = 0usize;
+        rebuild_all_recursive(
+            lib_root,
+            "",
+            cfg.view_max_edge,
+            cfg.thumb_quality,
+            &mut folders_rebuilt,
+            &mut photos_rebuilt,
+        );
+        Ok(RebuildResponse {
+            folders_rebuilt,
+            photos_rebuilt,
+        })
     })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn get_repo_info() -> Result<Vec<RepoFileInfo>, String> {
+pub async fn get_repo_info() -> Result<Vec<RepoFileInfo>, String> {
     Ok(vec![
         RepoFileInfo {
             path: "LICENSE".into(),
@@ -863,7 +991,7 @@ pub fn get_repo_info() -> Result<Vec<RepoFileInfo>, String> {
         },
         RepoFileInfo {
             path: "src-tauri/src/commands.rs".into(),
-            description: "Native Windows Rust backend (rusqlite, lossless EXIF/XMP, .recycle_bin)".into(),
+            description: "Native Windows Rust backend (async spawn_blocking, lazy per-folder image_cache.db, lossless EXIF/XMP)".into(),
             exists: true,
             preview: "Running natively via Tauri 2 + Windows WebView2 (no Node.js required).".into(),
         },
@@ -871,18 +999,25 @@ pub fn get_repo_info() -> Result<Vec<RepoFileInfo>, String> {
 }
 
 #[tauri::command]
-pub fn run_python_bulk_rename(script_path: String, target_folder: String) -> Result<String, String> {
-    if script_path.trim().is_empty() {
-        return Err("No Python bulk-rename script path configured in Settings.".into());
-    }
-    let output = Command::new("python")
-        .arg(&script_path)
-        .arg(&target_folder)
-        .output()
-        .map_err(|e| format!("Failed to launch python script: {e}"))?;
+pub async fn run_python_bulk_rename(
+    script_path: String,
+    target_folder: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if script_path.trim().is_empty() {
+            return Err("No Python bulk-rename script path configured in Settings.".into());
+        }
+        let output = Command::new("python")
+            .arg(&script_path)
+            .arg(&target_folder)
+            .output()
+            .map_err(|e| format!("Failed to launch python script: {e}"))?;
 
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).to_string());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).to_string());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
