@@ -847,3 +847,143 @@ pub fn write_exif_rating(file_path: &Path, rating: u8) -> Result<ExifMetadata, S
     meta.exif_rating = Some(clamped);
     Ok(meta)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_jpeg_bytes() -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([120, 150, 180]));
+        let dyn_img = image::DynamicImage::ImageRgb8(img);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        dyn_img
+            .write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .expect("encode minimal jpeg");
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn rating_percent_conversion_and_clamping() {
+        assert_eq!(rating_to_percent(0), 0);
+        assert_eq!(rating_to_percent(1), 1);
+        assert_eq!(rating_to_percent(2), 25);
+        assert_eq!(rating_to_percent(3), 50);
+        assert_eq!(rating_to_percent(4), 75);
+        assert_eq!(rating_to_percent(5), 99);
+        assert_eq!(rating_to_percent(9), 99);
+
+        assert_eq!(percent_to_rating(0), 0);
+        assert_eq!(percent_to_rating(1), 1);
+        assert_eq!(percent_to_rating(25), 2);
+        assert_eq!(percent_to_rating(50), 3);
+        assert_eq!(percent_to_rating(75), 4);
+        assert_eq!(percent_to_rating(99), 5);
+        assert_eq!(percent_to_rating(100), 5);
+    }
+
+    #[test]
+    fn exposure_formatting_and_parsing() {
+        assert_eq!(format_exposure_time(0.0), None);
+        assert_eq!(format_exposure_time(0.004), Some("1/250s".into()));
+        assert_eq!(format_exposure_time(2.5), Some("2.5s".into()));
+
+        assert_eq!(parse_exposure_string("1/250s"), Some((1, 250)));
+        assert_eq!(parse_exposure_string("1/60"), Some((1, 60)));
+        assert_eq!(parse_exposure_string("2.5s"), Some((25, 10)));
+        assert_eq!(parse_exposure_string("0s"), None);
+        assert_eq!(parse_exposure_string("invalid"), None);
+    }
+
+    #[test]
+    fn xmp_rating_parsing_variants() {
+        let make_payload = |xml: &str| {
+            let mut v = XMP_HEADER.to_vec();
+            v.extend_from_slice(xml.as_bytes());
+            v
+        };
+
+        assert_eq!(parse_xmp_rating(&make_payload(r#"<rdf:Description xmp:Rating="4"/>"#)), Some(4));
+        assert_eq!(parse_xmp_rating(&make_payload(r#"<rdf:Description xmp:Rating='2'/>"#)), Some(2));
+        assert_eq!(parse_xmp_rating(&make_payload("<xmp:Rating>5</xmp:Rating>")), Some(5));
+        assert_eq!(parse_xmp_rating(&make_payload(r#"<rdf:Description xmp:Rating="9"/>"#)), Some(5));
+        assert_eq!(parse_xmp_rating(&make_payload(r#"<rdf:Description xmp:Rating="-1"/>"#)), Some(0));
+        assert_eq!(parse_xmp_rating(&make_payload("<rdf:Description/>")), None);
+        assert_eq!(parse_xmp_rating(b"short"), None);
+    }
+
+    #[test]
+    fn exif_app1_payload_roundtrip() {
+        let original = ExifMetadata {
+            rating: 4,
+            rating_percent: 75,
+            xmp_rating: Some(4),
+            exif_rating: Some(4),
+            make: Some("Canon".into()),
+            model: Some("EOS R5".into()),
+            lens_model: Some("RF 24-70mm F2.8L".into()),
+            date_time_original: Some("2026:03:15 14:22:01".into()),
+            exposure_time: Some("1/500s".into()),
+            f_number: Some(2.8),
+            iso: Some(400),
+            focal_length: Some(50),
+            orientation: Some(1),
+        };
+
+        let payload = build_exif_app1_payload(&original, 4);
+        let parsed = parse_exif_payload(&payload);
+
+        assert_eq!(parsed.make.as_deref(), Some("Canon"));
+        assert_eq!(parsed.model.as_deref(), Some("EOS R5"));
+        assert_eq!(parsed.lens_model.as_deref(), Some("RF 24-70mm F2.8L"));
+        assert_eq!(parsed.date_time_original.as_deref(), Some("2026:03:15 14:22:01"));
+        assert_eq!(parsed.exposure_time.as_deref(), Some("1/500s"));
+        assert_eq!(parsed.f_number, Some(2.8));
+        assert_eq!(parsed.iso, Some(400));
+        assert_eq!(parsed.focal_length, Some(50));
+        assert_eq!(parsed.orientation, Some(1));
+        assert_eq!(parsed.exif_rating, Some(4));
+        assert_eq!(parsed.rating_percent, 75);
+    }
+
+    #[test]
+    fn write_and_read_jpeg_rating_end_to_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sample.jpg");
+        fs::write(&path, minimal_jpeg_bytes()).expect("write jpeg");
+
+        let written = write_exif_rating(&path, 5).expect("write rating");
+        assert_eq!(written.rating, 5);
+        assert_eq!(written.rating_percent, 99);
+        assert_eq!(written.exif_rating, Some(5));
+        assert_eq!(written.xmp_rating, Some(5));
+
+        let read_disk = read_exif_metadata(&path);
+        assert_eq!(read_disk.rating, 5);
+        assert_eq!(read_disk.rating_percent, 99);
+        assert_eq!(read_disk.exif_rating, Some(5));
+        assert_eq!(read_disk.xmp_rating, Some(5));
+
+        let bytes = fs::read(&path).expect("read bytes");
+        let read_mem = read_exif_metadata_from_bytes(&path, &bytes);
+        assert_eq!(read_mem.rating, 5);
+        assert_eq!(read_mem.exif_rating, Some(5));
+        assert_eq!(read_mem.xmp_rating, Some(5));
+
+        // Overwrite with 0 to clear rating
+        write_exif_rating(&path, 0).expect("clear rating");
+        let cleared = read_exif_metadata(&path);
+        assert_eq!(cleared.rating, 0);
+        assert_eq!(cleared.rating_percent, 0);
+    }
+
+    #[test]
+    fn non_jpeg_read_returns_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png_path = dir.path().join("sample.png");
+        fs::write(&png_path, b"not a jpeg").expect("write png");
+
+        let meta = read_exif_metadata(&png_path);
+        assert_eq!(meta.rating, 0);
+        assert_eq!(meta.make, None);
+    }
+}

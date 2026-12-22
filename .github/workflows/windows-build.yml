@@ -38,6 +38,12 @@ jobs:
       - name: Type-check frontend
         run: npm run lint
 
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Build Tauri 2 Windows installers (NSIS & MSI)
         run: npx --yes @tauri-apps/cli@2 build
 

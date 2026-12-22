@@ -710,8 +710,12 @@ fn text_error_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
 /// Hot cached path: cached AppConfig -> pooled read-only SQLite connection ->
 /// `prepare_cached` BLOB-only query -> raw JPEG bytes straight into WebView2.
 pub fn handle_pdimg_request(path: &str, query: &str) -> Response<Vec<u8>> {
-    let params = parse_query_params(query);
     let cfg = load_config_inner();
+    handle_pdimg_request_with_config(&cfg, path, query)
+}
+
+fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) -> Response<Vec<u8>> {
+    let params = parse_query_params(query);
     let lib_root = Path::new(&cfg.library_path);
 
     if path == "/bin" {
@@ -1496,4 +1500,149 @@ pub async fn run_python_bulk_rename(
     })
     .await
     .map_err(|e| format!("Task failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::encode_and_store_from_bytes;
+
+    #[test]
+    fn query_parsing_and_percent_decoding() {
+        assert_eq!(percent_decode("hello+world%20%26%23"), "hello world &#");
+        assert_eq!(percent_decode("2026%2FTrip%20Photos"), "2026/Trip Photos");
+        assert_eq!(percent_decode("bad%ZZvalue"), "bad%ZZvalue");
+
+        let params = parse_query_params("folder=2026%2FMarch+Trip&file=IMG_001.JPG&variant=view&flag");
+        assert_eq!(params.get("folder").map(String::as_str), Some("2026/March Trip"));
+        assert_eq!(params.get("file").map(String::as_str), Some("IMG_001.JPG"));
+        assert_eq!(params.get("variant").map(String::as_str), Some("view"));
+        assert_eq!(params.get("flag").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn safe_path_resolution_blocks_traversal() {
+        let root = Path::new("C:/Photos");
+        let (dir, rel) = resolve_safe_folder(root, r"\2026\March\").expect("valid folder");
+        assert_eq!(rel, "2026/March");
+        assert!(dir.ends_with("March"));
+
+        assert!(resolve_safe_folder(root, "../secret").is_err());
+        assert!(resolve_safe_folder(root, "2026/../../etc").is_err());
+
+        assert!(resolve_safe_file(root, "2026", "ok.jpg").is_ok());
+        assert!(resolve_safe_file(root, "2026", "../escape.jpg").is_err());
+        assert!(resolve_safe_file(root, "2026", "sub/file.jpg").is_err());
+        assert!(resolve_safe_file(root, "2026", "").is_err());
+        assert!(resolve_safe_file(root, "2026", "..").is_err());
+    }
+
+    #[test]
+    fn skip_system_and_hidden_dirs() {
+        assert!(should_skip_dir_name(".recycle_bin"));
+        assert!(should_skip_dir_name(".git"));
+        assert!(should_skip_dir_name("$RECYCLE.BIN"));
+        assert!(should_skip_dir_name("System Volume Information"));
+        assert!(!should_skip_dir_name("2026-Vacation"));
+    }
+
+    #[test]
+    fn mime_detection_and_sorting() {
+        assert_eq!(image_mime_for_path(Path::new("a.JPG")), "image/jpeg");
+        assert_eq!(image_mime_for_path(Path::new("b.png")), "image/png");
+        assert_eq!(image_mime_for_path(Path::new("c.webp")), "image/webp");
+
+        let mut nodes = vec![
+            DirectoryNode {
+                name: "Bravo".into(),
+                path: "Bravo".into(),
+                photo_count: 1,
+                total_photo_count: 1,
+                modified_at: 200,
+                has_cache_db: false,
+                has_children: false,
+                children: Vec::new(),
+            },
+            DirectoryNode {
+                name: "alpha".into(),
+                path: "alpha".into(),
+                photo_count: 1,
+                total_photo_count: 1,
+                modified_at: 100,
+                has_cache_db: false,
+                has_children: false,
+                children: Vec::new(),
+            },
+        ];
+
+        sort_nodes(&mut nodes, "name-asc");
+        assert_eq!(nodes[0].name, "alpha");
+        sort_nodes(&mut nodes, "name-desc");
+        assert_eq!(nodes[0].name, "Bravo");
+        sort_nodes(&mut nodes, "date-desc");
+        assert_eq!(nodes[0].modified_at, 200);
+        sort_nodes(&mut nodes, "date-asc");
+        assert_eq!(nodes[0].modified_at, 100);
+    }
+
+    #[test]
+    fn pdimg_handler_serves_cached_binary_and_rejects_bad_requests() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("Trip");
+        fs::create_dir_all(&sub).expect("mkdir Trip");
+
+        let img = image::RgbImage::from_pixel(320, 240, image::Rgb([10, 90, 180]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        let bytes = cursor.into_inner();
+        let file_path = sub.join("pic.jpg");
+        fs::write(&file_path, &bytes).expect("write jpeg");
+        let meta = fs::metadata(&file_path).expect("stat jpeg");
+        let fsize = meta.len();
+        let mtime = file_mtime_ms(&file_path);
+
+        encode_and_store_from_bytes(
+            &sub,
+            "Trip",
+            "pic.jpg",
+            &bytes,
+            fsize,
+            mtime,
+            ExifMetadata::default(),
+            1600,
+            85,
+        )
+        .expect("cache jpeg");
+
+        let cfg = AppConfig {
+            library_path: dir.path().to_string_lossy().to_string(),
+            view_max_edge: 1600,
+            thumb_quality: 85,
+            dir_sort_order: "name-asc".into(),
+            python_rename_script_path: String::new(),
+        };
+
+        let query = format!("folder=Trip&file=pic.jpg&variant=view&s={fsize}&m={mtime}");
+        let ok_resp = handle_pdimg_request_with_config(&cfg, "/photo", &query);
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp.headers().get("Content-Type").and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            ok_resp.headers().get("Cache-Control").and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert!(ok_resp.body().starts_with(&[0xff, 0xd8]));
+
+        let bad_resp = handle_pdimg_request_with_config(&cfg, "/photo", "folder=..&file=pic.jpg");
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let missing_resp = handle_pdimg_request_with_config(&cfg, "/unknown", "");
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        crate::cache::invalidate_readonly_conn(&sub);
+    }
 }

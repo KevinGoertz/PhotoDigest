@@ -1010,3 +1010,182 @@ pub fn get_directory_cache_stats(
         last_synced_at,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::RgbImage;
+
+    fn sample_jpeg_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = RgbImage::from_pixel(w, h, image::Rgb([40, 120, 200]));
+        let dyn_img = DynamicImage::ImageRgb8(img);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        dyn_img
+            .write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .expect("encode sample jpeg");
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn supported_image_names_and_unc_detection() {
+        assert!(is_supported_image_name("IMG_0001.JPG"));
+        assert!(is_supported_image_name("photo.jpeg"));
+        assert!(is_supported_image_name("diagram.png"));
+        assert!(is_supported_image_name("banner.WebP"));
+        assert!(!is_supported_image_name(".hidden.jpg"));
+        assert!(!is_supported_image_name("notes.txt"));
+        assert!(!is_supported_image_name("image_cache.db"));
+
+        assert!(is_unc_path(Path::new(r"\\taycan\Photos\2026")));
+        assert!(is_unc_path(Path::new("//taycan/Photos/2026")));
+        assert!(!is_unc_path(Path::new(r"C:\Photos\2026")));
+        assert!(!is_unc_path(Path::new("/tmp/photos")));
+    }
+
+    #[test]
+    fn encode_resized_jpeg_caps_max_edge_without_upscaling() {
+        let big = DynamicImage::ImageRgb8(RgbImage::new(800, 400));
+        let resized_bytes = encode_resized_jpeg(&big, 360, 80).expect("resize big");
+        assert!(resized_bytes.starts_with(&[0xff, 0xd8]));
+        let decoded = image::load_from_memory(&resized_bytes).expect("decode resized");
+        assert_eq!(decoded.width(), 360);
+        assert_eq!(decoded.height(), 180);
+
+        let small = DynamicImage::ImageRgb8(RgbImage::new(120, 80));
+        let kept_bytes = encode_resized_jpeg(&small, 360, 80).expect("keep small");
+        let kept = image::load_from_memory(&kept_bytes).expect("decode small");
+        assert_eq!(kept.width(), 120);
+        assert_eq!(kept.height(), 80);
+    }
+
+    #[test]
+    fn cache_job_guard_deduplicates_until_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("dedupe.jpg");
+
+        let g1 = try_claim_cache_job(&target);
+        assert!(g1.is_some());
+        assert!(try_claim_cache_job(&target).is_none());
+
+        drop(g1);
+        assert!(try_claim_cache_job(&target).is_some());
+    }
+
+    #[test]
+    fn pooled_blob_lookup_store_update_and_remove() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_name = "test.jpg";
+        let full_path = dir.path().join(file_name);
+        let bytes = sample_jpeg_bytes(640, 480);
+        fs::write(&full_path, &bytes).expect("write image");
+        let meta = fs::metadata(&full_path).expect("stat");
+        let fsize = meta.len();
+        let mtime = metadata_mtime_ms(&meta);
+
+        let exif = ExifMetadata {
+            rating: 3,
+            rating_percent: 50,
+            make: Some("Sony".into()),
+            ..Default::default()
+        };
+
+        let (rec, thumb_small, thumb_view) = encode_and_store_from_bytes(
+            dir.path(),
+            "test_dir",
+            file_name,
+            &bytes,
+            fsize,
+            mtime,
+            exif,
+            1600,
+            85,
+        )
+        .expect("store cache");
+
+        assert_eq!(rec.width, 640);
+        assert_eq!(rec.height, 480);
+        assert_eq!(rec.rating, 3);
+
+        // Fast BLOB-only hits (matching size/mtime)
+        let small_hit = lookup_cached_blob_fast(
+            dir.path(),
+            file_name,
+            "small",
+            1600,
+            Some(fsize),
+            Some(mtime),
+        );
+        assert_eq!(small_hit.as_deref(), Some(thumb_small.as_slice()));
+
+        let view_hit = lookup_cached_blob_fast(
+            dir.path(),
+            file_name,
+            "view",
+            1600,
+            Some(fsize),
+            Some(mtime),
+        );
+        assert_eq!(view_hit.as_deref(), Some(thumb_view.as_slice()));
+
+        // Mismatched size/mtime or max_edge invalidates hit
+        assert!(lookup_cached_blob_fast(dir.path(), file_name, "view", 1600, Some(fsize + 1), Some(mtime)).is_none());
+        assert!(lookup_cached_blob_fast(dir.path(), file_name, "view", 1920, Some(fsize), Some(mtime)).is_none());
+        // `small` ignores view max_edge
+        assert!(lookup_cached_blob_fast(dir.path(), file_name, "small", 1920, Some(fsize), Some(mtime)).is_some());
+
+        // list_folder_fast hydrates from SQLite
+        let (rows, db_size) = list_folder_fast(dir.path(), "test_dir", 1600).expect("list fast");
+        assert!(db_size > 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].rating, 3);
+        assert_eq!(rows[0].width, 640);
+        assert_eq!(rows[0].exif.make.as_deref(), Some("Sony"));
+
+        // update_cache_rating persists cleanly
+        let updated_exif = ExifMetadata {
+            rating: 5,
+            rating_percent: 99,
+            ..Default::default()
+        };
+        update_cache_rating(dir.path(), "test_dir", file_name, &updated_exif).expect("update rating");
+        let (rows_after, _) = list_folder_fast(dir.path(), "test_dir", 1600).expect("list after rating");
+        assert_eq!(rows_after[0].rating, 5);
+
+        // stats reflect fresh single entry
+        let stats = get_directory_cache_stats(dir.path(), "test_dir", 1600);
+        assert!(stats.db_exists);
+        assert_eq!(stats.indexed_count, 1);
+        assert_eq!(stats.disk_photo_count, 1);
+        assert_eq!(stats.stale_count, 0);
+
+        // remove_cache_entry deletes row
+        remove_cache_entry(dir.path(), "test_dir", file_name).expect("remove entry");
+        let stats_after = get_directory_cache_stats(dir.path(), "test_dir", 1600);
+        assert_eq!(stats_after.indexed_count, 0);
+        assert_eq!(stats_after.stale_count, 1);
+
+        invalidate_readonly_conn(dir.path());
+    }
+
+    #[test]
+    fn sync_directory_cache_rebuilds_from_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let full_path = dir.path().join("rebuild.jpg");
+        fs::write(&full_path, sample_jpeg_bytes(400, 300)).expect("write image");
+
+        let (records, db_size, rebuilt) =
+            sync_directory_cache(dir.path(), "rebuild_dir", 1280, 82, true).expect("sync rebuild");
+        assert_eq!(rebuilt, 1);
+        assert!(db_size > 0);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].width, 400);
+        assert_eq!(records[0].height, 300);
+
+        // Second non-forced sync skips already-fresh files
+        let (_, _, rebuilt_again) =
+            sync_directory_cache(dir.path(), "rebuild_dir", 1280, 82, false).expect("sync noop");
+        assert_eq!(rebuilt_again, 0);
+
+        invalidate_readonly_conn(dir.path());
+    }
+}
