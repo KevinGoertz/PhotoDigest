@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Native Tauri 2 command signatures matching the React frontend API contract.
-// Intended backend crates:
-//   - rusqlite (bundled): per-directory `image_cache.db`
-//   - image + rayon: parallel multi-core thumbnail decoding & resizing
-//   - lossless JPEG APP1 EXIF (0x4746 Rating, 0x4749 RatingPercent) + XMP (xmp:Rating) writer
-//   - atomic NTFS/same-volume rename into `<libraryRoot>/.recycle_bin/`
+// Native Tauri 2 command backend for FolioLens on Windows.
 
+use crate::cache::{
+    encode_resized_jpeg, file_mtime_ms, get_cached_thumbnail_blob, get_directory_cache_stats,
+    list_image_files_on_disk, remove_cache_entry, sync_directory_cache, update_cache_rating,
+    CachedImageRecord, DirectoryCacheStats, CACHE_DB_FILENAME,
+};
+use crate::exif::{read_exif_metadata, write_exif_rating, ExifMetadata};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri_plugin_dialog::DialogExt;
+
+const RECYCLE_BIN_DIR: &str = ".recycle_bin";
+const MANIFEST_FILE: &str = "manifest.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,89 +31,845 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UndoResult {
-    pub empty: bool,
-    pub folder: Option<String>,
-    pub file_name: Option<String>,
-    pub restored_rating: Option<u8>,
+pub struct DirectoryNode {
+    pub name: String,
+    pub path: String,
+    pub photo_count: usize,
+    pub total_photo_count: usize,
+    pub modified_at: i64,
+    pub has_cache_db: bool,
+    pub children: Vec<DirectoryNode>,
 }
 
-/// Windows Explorer rating percent mapping (0..=5 stars).
-pub fn rating_to_percent(rating: u8) -> u16 {
-    match rating.min(5) {
-        1 => 1,
-        2 => 25,
-        3 => 50,
-        4 => 75,
-        5 => 99,
-        _ => 0,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeResponse {
+    pub root: DirectoryNode,
+    pub recycle_bin_count: usize,
+    pub library_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderPhotosResponse {
+    pub folder: String,
+    pub photos: Vec<CachedImageRecord>,
+    pub total_in_folder: usize,
+    pub db_size_bytes: u64,
+    pub rebuilt_count: usize,
+    pub cache_max_edge: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecycleBinEntry {
+    pub recycle_id: String,
+    pub stored_file_name: String,
+    pub original_folder: String,
+    pub original_file_name: String,
+    pub previous_rating: u8,
+    pub deleted_at: i64,
+    pub file_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoAction {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub action_type: String,
+    pub folder: String,
+    pub file_name: String,
+    pub previous_rating: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_rating: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recycle_id: Option<String>,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateResponse {
+    pub exif: ExifMetadata,
+    pub previous_rating: u8,
+    pub undo_action: UndoAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteResponse {
+    pub entry: RecycleBinEntry,
+    pub undo_action: UndoAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoResponse {
+    pub empty: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<UndoAction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored_rating: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_undo: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoHistoryResponse {
+    pub count: usize,
+    pub top: Option<UndoAction>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResponse {
+    pub folder: String,
+    pub file_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildResponse {
+    pub folders_rebuilt: usize,
+    pub photos_rebuilt: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoFileInfo {
+    pub path: String,
+    pub description: String,
+    pub exists: bool,
+    pub preview: String,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn app_data_dir() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("FolioLens");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn config_file_path() -> PathBuf {
+    app_data_dir().join("config.json")
+}
+
+fn undo_file_path() -> PathBuf {
+    app_data_dir().join("undo.json")
+}
+
+fn default_library_dir() -> PathBuf {
+    if let Some(pic) = dirs::picture_dir() {
+        if pic.exists() {
+            return pic;
+        }
+    }
+    let fallback = app_data_dir().join("Library");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
+fn load_config_inner() -> AppConfig {
+    let cfg_path = config_file_path();
+    if let Ok(text) = fs::read_to_string(&cfg_path) {
+        if let Ok(parsed) = serde_json::from_str::<AppConfig>(&text) {
+            if Path::new(&parsed.library_path).is_dir() {
+                return parsed;
+            }
+        }
+    }
+    let default_cfg = AppConfig {
+        library_path: default_library_dir().to_string_lossy().to_string(),
+        view_max_edge: 1600,
+        thumb_quality: 88,
+        dir_sort_order: "name-asc".into(),
+        python_rename_script_path: String::new(),
+    };
+    let _ = ensure_recycle_bin(Path::new(&default_cfg.library_path));
+    if let Ok(json) = serde_json::to_string_pretty(&default_cfg) {
+        let _ = fs::write(&cfg_path, json);
+    }
+    default_cfg
+}
+
+fn ensure_recycle_bin(library_root: &Path) -> Result<PathBuf, String> {
+    let bin = library_root.join(RECYCLE_BIN_DIR);
+    if !bin.exists() {
+        fs::create_dir_all(&bin).map_err(|e| format!("Failed creating .recycle_bin: {e}"))?;
+    }
+    let manifest = bin.join(MANIFEST_FILE);
+    if !manifest.exists() {
+        fs::write(&manifest, "[]").map_err(|e| format!("Failed creating manifest.json: {e}"))?;
+    }
+    Ok(bin)
+}
+
+fn load_manifest(library_root: &Path) -> Vec<RecycleBinEntry> {
+    let Ok(bin) = ensure_recycle_bin(library_root) else {
+        return Vec::new();
+    };
+    let Ok(text) = fs::read_to_string(bin.join(MANIFEST_FILE)) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_manifest(library_root: &Path, entries: &[RecycleBinEntry]) -> Result<(), String> {
+    let bin = ensure_recycle_bin(library_root)?;
+    let manifest_path = bin.join(MANIFEST_FILE);
+    let tmp_path = bin.join(format!(".tmp_{}_{}", now_ms(), MANIFEST_FILE));
+    let json = serde_json::to_string_pretty(entries)
+        .map_err(|e| format!("Failed serializing manifest: {e}"))?;
+    fs::write(&tmp_path, json).map_err(|e| format!("Failed writing manifest: {e}"))?;
+    fs::rename(&tmp_path, &manifest_path)
+        .map_err(|e| format!("Failed replacing manifest: {e}"))?;
+    Ok(())
+}
+
+fn load_undo_stack() -> Vec<UndoAction> {
+    let Ok(text) = fs::read_to_string(undo_file_path()) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_undo_stack(stack: &[UndoAction]) {
+    let start = stack.len().saturating_sub(100);
+    if let Ok(json) = serde_json::to_string_pretty(&stack[start..]) {
+        let _ = fs::write(undo_file_path(), json);
+    }
+}
+
+fn push_undo_action(action: UndoAction) -> UndoAction {
+    let mut stack = load_undo_stack();
+    stack.push(action.clone());
+    save_undo_stack(&stack);
+    action
+}
+
+fn resolve_safe_folder(library_root: &Path, relative_folder: &str) -> Result<(PathBuf, String), String> {
+    let cleaned = relative_folder
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    let mut out = library_root.to_path_buf();
+    if !cleaned.is_empty() {
+        for part in Path::new(&cleaned).components() {
+            match part {
+                Component::Normal(seg) => out.push(seg),
+                Component::CurDir => {}
+                _ => return Err("Invalid folder path".into()),
+            }
+        }
+    }
+    Ok((out, cleaned))
+}
+
+fn resolve_safe_file(
+    library_root: &Path,
+    relative_folder: &str,
+    file_name: &str,
+) -> Result<(PathBuf, PathBuf, String), String> {
+    if file_name.is_empty()
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name == "."
+        || file_name == ".."
+    {
+        return Err("Invalid file name".into());
+    }
+    let (dir, rel) = resolve_safe_folder(library_root, relative_folder)?;
+    let file = dir.join(file_name);
+    Ok((dir, file, rel))
+}
+
+fn sort_nodes(nodes: &mut [DirectoryNode], sort_order: &str) {
+    nodes.sort_by(|a, b| match sort_order {
+        "name-desc" => b.name.to_ascii_lowercase().cmp(&a.name.to_ascii_lowercase()),
+        "date-desc" => b.modified_at.cmp(&a.modified_at),
+        "date-asc" => a.modified_at.cmp(&b.modified_at),
+        _ => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+    });
+    for n in nodes.iter_mut() {
+        sort_nodes(&mut n.children, sort_order);
+    }
+}
+
+fn walk_tree(abs_dir: &Path, rel_posix: &str, sort_order: &str) -> DirectoryNode {
+    let modified_at = file_mtime_ms(abs_dir);
+    let photo_count = list_image_files_on_disk(abs_dir).len();
+    let has_cache_db = abs_dir.join(CACHE_DB_FILENAME).exists();
+
+    let mut children = Vec::new();
+    if let Ok(entries) = fs::read_dir(abs_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || name == RECYCLE_BIN_DIR {
+                continue;
+            }
+            let child_rel = if rel_posix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel_posix}/{name}")
+            };
+            children.push(walk_tree(&p, &child_rel, sort_order));
+        }
+    }
+    sort_nodes(&mut children, sort_order);
+    let total_photo_count = photo_count + children.iter().map(|c| c.total_photo_count).sum::<usize>();
+    let name = if rel_posix.is_empty() {
+        abs_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Library Root")
+            .to_string()
+    } else {
+        rel_posix.rsplit('/').next().unwrap_or(rel_posix).to_string()
+    };
+
+    DirectoryNode {
+        name,
+        path: rel_posix.to_string(),
+        photo_count,
+        total_photo_count,
+        modified_at,
+        has_cache_db,
+        children,
     }
 }
 
 #[tauri::command]
 pub fn get_config() -> Result<AppConfig, String> {
-    Ok(AppConfig {
-        library_path: String::new(),
-        view_max_edge: 1600,
-        thumb_quality: 88,
-        dir_sort_order: "name-asc".into(),
-        python_rename_script_path: String::new(),
-    })
+    Ok(load_config_inner())
 }
 
 #[tauri::command]
 pub fn save_config(config: AppConfig) -> Result<AppConfig, String> {
-    Ok(config)
+    let lib_path = Path::new(&config.library_path);
+    if !lib_path.exists() || !lib_path.is_dir() {
+        return Err(format!("Directory does not exist: {}", config.library_path));
+    }
+    let sort = match config.dir_sort_order.as_str() {
+        "name-asc" | "name-desc" | "date-desc" | "date-asc" => config.dir_sort_order,
+        _ => "name-asc".into(),
+    };
+    let sanitized = AppConfig {
+        library_path: lib_path.to_string_lossy().to_string(),
+        view_max_edge: config.view_max_edge.clamp(640, 3840),
+        thumb_quality: config.thumb_quality.clamp(50, 98),
+        dir_sort_order: sort,
+        python_rename_script_path: config.python_rename_script_path.trim().to_string(),
+    };
+    ensure_recycle_bin(lib_path)?;
+    let json = serde_json::to_string_pretty(&sanitized)
+        .map_err(|e| format!("Failed serializing config: {e}"))?;
+    fs::write(config_file_path(), json).map_err(|e| format!("Failed saving config: {e}"))?;
+    Ok(sanitized)
 }
 
 #[tauri::command]
-pub fn list_tree(_sort: Option<String>) -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!({ "root": null, "recycleBinCount": 0 }))
+pub async fn pick_library_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .blocking_pick_folder()
+            .map(|p| p.to_string())
+    })
+    .await
+    .map_err(|e| format!("Folder dialog failed: {e}"))
 }
 
 #[tauri::command]
-pub fn list_folder_photos(_folder: String, _rating: String) -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!({ "photos": [], "totalInFolder": 0 }))
-}
-
-#[tauri::command]
-pub fn rate_photo(folder: String, file_name: String, rating: u8) -> Result<serde_json::Value, String> {
-    let pct = rating_to_percent(rating);
-    Ok(serde_json::json!({
-        "folder": folder,
-        "fileName": file_name,
-        "rating": rating.min(5),
-        "ratingPercent": pct
-    }))
-}
-
-#[tauri::command]
-pub fn delete_photo(folder: String, file_name: String) -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!({ "folder": folder, "fileName": file_name, "movedTo": ".recycle_bin" }))
-}
-
-#[tauri::command]
-pub fn undo_last_action() -> Result<UndoResult, String> {
-    Ok(UndoResult {
-        empty: true,
-        folder: None,
-        file_name: None,
-        restored_rating: None,
+pub fn list_tree(sort: Option<String>) -> Result<TreeResponse, String> {
+    let cfg = load_config_inner();
+    let sort_order = sort.unwrap_or_else(|| cfg.dir_sort_order.clone());
+    let lib_root = Path::new(&cfg.library_path);
+    let root = walk_tree(lib_root, "", &sort_order);
+    let recycle_bin_count = load_manifest(lib_root).len();
+    Ok(TreeResponse {
+        root,
+        recycle_bin_count,
+        library_path: cfg.library_path,
     })
 }
 
 #[tauri::command]
-pub fn restore_from_recycle_bin(_recycle_id: String) -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!({ "restored": true }))
+pub fn list_folder_photos(folder: String, rating: String) -> Result<FolderPhotosResponse, String> {
+    let cfg = load_config_inner();
+    let (abs_dir, rel) = resolve_safe_folder(Path::new(&cfg.library_path), &folder)?;
+    if !abs_dir.exists() || !abs_dir.is_dir() {
+        return Err(format!("Folder not found: {folder}"));
+    }
+    let label = if rel.is_empty() { "/" } else { &rel };
+    let (records, db_size_bytes, rebuilt_count) =
+        sync_directory_cache(&abs_dir, label, cfg.view_max_edge, cfg.thumb_quality, false)?;
+    let total_in_folder = records.len();
+
+    let photos: Vec<CachedImageRecord> = if rating == "unrated" {
+        records.into_iter().filter(|r| r.rating == 0).collect()
+    } else if let Ok(target) = rating.parse::<u8>() {
+        if (1..=5).contains(&target) {
+            records.into_iter().filter(|r| r.rating == target).collect()
+        } else {
+            records
+        }
+    } else {
+        records
+    };
+
+    Ok(FolderPhotosResponse {
+        folder: rel,
+        photos,
+        total_in_folder,
+        db_size_bytes,
+        rebuilt_count,
+        cache_max_edge: cfg.view_max_edge,
+    })
 }
 
 #[tauri::command]
-pub fn rebuild_cache(_folder: Option<String>) -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!({ "foldersRebuilt": 0, "photosRebuilt": 0 }))
+pub fn get_photo_data_url(folder: String, file_name: String, variant: String) -> Result<String, String> {
+    let cfg = load_config_inner();
+    let (abs_dir, abs_file, rel) =
+        resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
+    if !abs_file.exists() {
+        return Err(format!("File not found: {file_name}"));
+    }
+
+    if variant == "original" {
+        let bytes = fs::read(&abs_file).map_err(|e| format!("Failed reading image: {e}"))?;
+        let ext = abs_file
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("jpg")
+            .to_ascii_lowercase();
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "webp" => "image/webp",
+            _ => "image/jpeg",
+        };
+        return Ok(format!("data:{mime};base64,{}", BASE64.encode(&bytes)));
+    }
+
+    let label = if rel.is_empty() { "/" } else { &rel };
+    let v = if variant == "small" { "small" } else { "view" };
+    let blob = get_cached_thumbnail_blob(
+        &abs_dir,
+        label,
+        &file_name,
+        v,
+        cfg.view_max_edge,
+        cfg.thumb_quality,
+    )?;
+    Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)))
 }
 
-/// Hook to invoke the user's existing Python bulk-rename script on the active folder,
-/// after which FolioLens reconciles `<folder>/image_cache.db`.
+#[tauri::command]
+pub fn rate_photo(folder: String, file_name: String, rating: u8) -> Result<RateResponse, String> {
+    let cfg = load_config_inner();
+    let (abs_dir, abs_file, rel) =
+        resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
+    if !abs_file.exists() {
+        return Err(format!("File not found: {file_name}"));
+    }
+    let before = read_exif_metadata(&abs_file);
+    let clamped = rating.min(5);
+    let updated = write_exif_rating(&abs_file, clamped)?;
+    let label = if rel.is_empty() { "/" } else { &rel };
+    update_cache_rating(&abs_dir, label, &file_name, &updated)?;
+
+    let ts = now_ms();
+    let undo_action = push_undo_action(UndoAction {
+        id: format!("{ts}-r"),
+        action_type: "rate".into(),
+        folder: rel,
+        file_name,
+        previous_rating: before.rating,
+        new_rating: Some(clamped),
+        recycle_id: None,
+        timestamp: ts,
+    });
+
+    Ok(RateResponse {
+        exif: updated,
+        previous_rating: before.rating,
+        undo_action,
+    })
+}
+
+#[tauri::command]
+pub fn delete_photo(folder: String, file_name: String) -> Result<DeleteResponse, String> {
+    let cfg = load_config_inner();
+    let lib_root = Path::new(&cfg.library_path);
+    let (abs_dir, abs_file, rel) = resolve_safe_file(lib_root, &folder, &file_name)?;
+    if !abs_file.exists() {
+        return Err(format!("File not found: {file_name}"));
+    }
+
+    let file_size = fs::metadata(&abs_file).map(|m| m.len()).unwrap_or(0);
+    let before = read_exif_metadata(&abs_file);
+    let bin = ensure_recycle_bin(lib_root)?;
+    let ts = now_ms();
+    let recycle_id = format!("{ts}_{}", std::process::id());
+    let stored_file_name = format!("{recycle_id}__{file_name}");
+    let dest = bin.join(&stored_file_name);
+
+    fs::rename(&abs_file, &dest).or_else(|_| {
+        fs::copy(&abs_file, &dest).map_err(|e| format!("Copy to recycle bin failed: {e}"))?;
+        fs::remove_file(&abs_file).map_err(|e| format!("Remove original failed: {e}"))
+    })?;
+
+    let label = if rel.is_empty() { "/" } else { &rel };
+    remove_cache_entry(&abs_dir, label, &file_name)?;
+
+    let entry = RecycleBinEntry {
+        recycle_id: recycle_id.clone(),
+        stored_file_name,
+        original_folder: rel.clone(),
+        original_file_name: file_name.clone(),
+        previous_rating: before.rating,
+        deleted_at: ts,
+        file_size,
+    };
+
+    let mut manifest = load_manifest(lib_root);
+    manifest.insert(0, entry.clone());
+    save_manifest(lib_root, &manifest)?;
+
+    let undo_action = push_undo_action(UndoAction {
+        id: format!("{ts}-d"),
+        action_type: "delete".into(),
+        folder: rel,
+        file_name,
+        previous_rating: before.rating,
+        new_rating: None,
+        recycle_id: Some(recycle_id),
+        timestamp: ts,
+    });
+
+    Ok(DeleteResponse { entry, undo_action })
+}
+
+fn restore_inner(recycle_id: &str) -> Result<RestoreResponse, String> {
+    let cfg = load_config_inner();
+    let lib_root = Path::new(&cfg.library_path);
+    let bin = ensure_recycle_bin(lib_root)?;
+    let mut manifest = load_manifest(lib_root);
+    let Some(idx) = manifest.iter().position(|e| e.recycle_id == recycle_id) else {
+        return Err("Recycle bin entry not found".into());
+    };
+    let entry = manifest.remove(idx);
+    let src = bin.join(&entry.stored_file_name);
+    if !src.exists() {
+        let _ = save_manifest(lib_root, &manifest);
+        return Err("Deleted file is missing from .recycle_bin".into());
+    }
+
+    let (target_dir, rel) = resolve_safe_folder(lib_root, &entry.original_folder)?;
+    fs::create_dir_all(&target_dir).map_err(|e| format!("Failed creating target folder: {e}"))?;
+
+    let mut restored_name = entry.original_file_name.clone();
+    let mut dest = target_dir.join(&restored_name);
+    if dest.exists() {
+        let p = Path::new(&restored_name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("jpg");
+        restored_name = format!("{stem}_restored_{}.{ext}", now_ms() % 10000);
+        dest = target_dir.join(&restored_name);
+    }
+
+    fs::rename(&src, &dest).or_else(|_| {
+        fs::copy(&src, &dest).map_err(|e| format!("Restore copy failed: {e}"))?;
+        fs::remove_file(&src).map_err(|e| format!("Recycle cleanup failed: {e}"))
+    })?;
+    save_manifest(lib_root, &manifest)?;
+
+    let label = if rel.is_empty() { "/" } else { &rel };
+    let _ = sync_directory_cache(&target_dir, label, cfg.view_max_edge, cfg.thumb_quality, false);
+
+    Ok(RestoreResponse {
+        folder: rel,
+        file_name: restored_name,
+    })
+}
+
+#[tauri::command]
+pub fn undo_last_action() -> Result<UndoResponse, String> {
+    let mut stack = load_undo_stack();
+    let Some(action) = stack.pop() else {
+        return Ok(UndoResponse {
+            empty: true,
+            action: None,
+            folder: None,
+            file_name: None,
+            restored_rating: None,
+            remaining_undo: Some(0),
+        });
+    };
+    save_undo_stack(&stack);
+    let cfg = load_config_inner();
+
+    if action.action_type == "rate" {
+        let (abs_dir, abs_file, rel) =
+            resolve_safe_file(Path::new(&cfg.library_path), &action.folder, &action.file_name)?;
+        if !abs_file.exists() {
+            return Err(format!("Cannot revert rating: {} not found", action.file_name));
+        }
+        let reverted = write_exif_rating(&abs_file, action.previous_rating)?;
+        let label = if rel.is_empty() { "/" } else { &rel };
+        update_cache_rating(&abs_dir, label, &action.file_name, &reverted)?;
+        Ok(UndoResponse {
+            empty: false,
+            folder: Some(rel),
+            file_name: Some(action.file_name.clone()),
+            restored_rating: Some(action.previous_rating),
+            remaining_undo: Some(stack.len()),
+            action: Some(action),
+        })
+    } else {
+        let Some(ref rid) = action.recycle_id else {
+            return Err("Missing recycle bin reference".into());
+        };
+        let restored = restore_inner(rid)?;
+        Ok(UndoResponse {
+            empty: false,
+            folder: Some(restored.folder),
+            file_name: Some(restored.file_name),
+            restored_rating: Some(action.previous_rating),
+            remaining_undo: Some(stack.len()),
+            action: Some(action),
+        })
+    }
+}
+
+#[tauri::command]
+pub fn get_undo_history() -> Result<UndoHistoryResponse, String> {
+    let stack = load_undo_stack();
+    Ok(UndoHistoryResponse {
+        count: stack.len(),
+        top: stack.last().cloned(),
+    })
+}
+
+#[tauri::command]
+pub fn list_recycle_bin() -> Result<Vec<RecycleBinEntry>, String> {
+    let cfg = load_config_inner();
+    let lib_root = Path::new(&cfg.library_path);
+    let bin = ensure_recycle_bin(lib_root)?;
+    let items = load_manifest(lib_root)
+        .into_iter()
+        .filter(|e| bin.join(&e.stored_file_name).exists())
+        .collect();
+    Ok(items)
+}
+
+#[tauri::command]
+pub fn get_recycle_bin_data_url(recycle_id: String) -> Result<String, String> {
+    let cfg = load_config_inner();
+    let lib_root = Path::new(&cfg.library_path);
+    let bin = ensure_recycle_bin(lib_root)?;
+    let entry = load_manifest(lib_root)
+        .into_iter()
+        .find(|e| e.recycle_id == recycle_id)
+        .ok_or_else(|| "Recycle bin entry not found".to_string())?;
+    let full = bin.join(&entry.stored_file_name);
+    let img = image::open(&full).map_err(|e| format!("Failed opening image: {e}"))?;
+    let bytes = encode_resized_jpeg(&img, 360, 78)?;
+    Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&bytes)))
+}
+
+#[tauri::command]
+pub fn restore_from_recycle_bin(recycle_id: String) -> Result<RestoreResponse, String> {
+    restore_inner(&recycle_id)
+}
+
+#[tauri::command]
+pub fn delete_recycle_bin_permanently(recycle_id: String) -> Result<(), String> {
+    let cfg = load_config_inner();
+    let lib_root = Path::new(&cfg.library_path);
+    let bin = ensure_recycle_bin(lib_root)?;
+    let mut manifest = load_manifest(lib_root);
+    if let Some(idx) = manifest.iter().position(|e| e.recycle_id == recycle_id) {
+        let entry = manifest.remove(idx);
+        let full = bin.join(&entry.stored_file_name);
+        if full.exists() {
+            let _ = fs::remove_file(full);
+        }
+        save_manifest(lib_root, &manifest)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn empty_recycle_bin() -> Result<usize, String> {
+    let cfg = load_config_inner();
+    let lib_root = Path::new(&cfg.library_path);
+    let bin = ensure_recycle_bin(lib_root)?;
+    let manifest = load_manifest(lib_root);
+    let mut deleted = 0usize;
+    for entry in &manifest {
+        let full = bin.join(&entry.stored_file_name);
+        if full.exists() && fs::remove_file(full).is_ok() {
+            deleted += 1;
+        }
+    }
+    save_manifest(lib_root, &[])?;
+    let remaining: Vec<UndoAction> = load_undo_stack()
+        .into_iter()
+        .filter(|a| a.action_type != "delete")
+        .collect();
+    save_undo_stack(&remaining);
+    Ok(deleted)
+}
+
+fn collect_cache_stats(dir: &Path, rel: &str, max_edge: u32, out: &mut Vec<DirectoryCacheStats>) {
+    let photos = list_image_files_on_disk(dir);
+    let has_db = dir.join(CACHE_DB_FILENAME).exists();
+    if !photos.is_empty() || has_db {
+        let label = if rel.is_empty() { "/" } else { rel };
+        out.push(get_directory_cache_stats(dir, label, max_edge));
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || name == RECYCLE_BIN_DIR {
+                continue;
+            }
+            let child_rel = if rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel}/{name}")
+            };
+            collect_cache_stats(&p, &child_rel, max_edge, out);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn get_cache_stats(folder: Option<String>) -> Result<Vec<DirectoryCacheStats>, String> {
+    let cfg = load_config_inner();
+    let lib_root = Path::new(&cfg.library_path);
+    if let Some(f) = folder {
+        let (abs, rel) = resolve_safe_folder(lib_root, &f)?;
+        let label = if rel.is_empty() { "/" } else { &rel };
+        return Ok(vec![get_directory_cache_stats(&abs, label, cfg.view_max_edge)]);
+    }
+    let mut out = Vec::new();
+    collect_cache_stats(lib_root, "", cfg.view_max_edge, &mut out);
+    Ok(out)
+}
+
+fn rebuild_all_recursive(
+    dir: &Path,
+    rel: &str,
+    max_edge: u32,
+    quality: u8,
+    folders_rebuilt: &mut usize,
+    photos_rebuilt: &mut usize,
+) {
+    let photos = list_image_files_on_disk(dir);
+    if !photos.is_empty() || dir.join(CACHE_DB_FILENAME).exists() {
+        let label = if rel.is_empty() { "/" } else { rel };
+        if let Ok((_, _, cnt)) = sync_directory_cache(dir, label, max_edge, quality, true) {
+            *folders_rebuilt += 1;
+            *photos_rebuilt += cnt;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || name == RECYCLE_BIN_DIR {
+                continue;
+            }
+            let child_rel = if rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel}/{name}")
+            };
+            rebuild_all_recursive(&p, &child_rel, max_edge, quality, folders_rebuilt, photos_rebuilt);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn rebuild_cache(folder: Option<String>) -> Result<RebuildResponse, String> {
+    let cfg = load_config_inner();
+    let lib_root = Path::new(&cfg.library_path);
+    if let Some(f) = folder {
+        let (abs, rel) = resolve_safe_folder(lib_root, &f)?;
+        let label = if rel.is_empty() { "/" } else { &rel };
+        let (_, _, count) =
+            sync_directory_cache(&abs, label, cfg.view_max_edge, cfg.thumb_quality, true)?;
+        return Ok(RebuildResponse {
+            folders_rebuilt: 1,
+            photos_rebuilt: count,
+        });
+    }
+    let mut folders_rebuilt = 0usize;
+    let mut photos_rebuilt = 0usize;
+    rebuild_all_recursive(
+        lib_root,
+        "",
+        cfg.view_max_edge,
+        cfg.thumb_quality,
+        &mut folders_rebuilt,
+        &mut photos_rebuilt,
+    );
+    Ok(RebuildResponse {
+        folders_rebuilt,
+        photos_rebuilt,
+    })
+}
+
+#[tauri::command]
+pub fn get_repo_info() -> Result<Vec<RepoFileInfo>, String> {
+    Ok(vec![
+        RepoFileInfo {
+            path: "LICENSE".into(),
+            description: "GNU General Public License Version 2 (GPL-2.0-only)".into(),
+            exists: true,
+            preview: "SPDX-License-Identifier: GPL-2.0-only\nhttps://www.gnu.org/licenses/old-licenses/gpl-2.0.txt".into(),
+        },
+        RepoFileInfo {
+            path: "src-tauri/src/commands.rs".into(),
+            description: "Native Windows Rust backend (rusqlite, lossless EXIF/XMP, .recycle_bin)".into(),
+            exists: true,
+            preview: "Running natively via Tauri 2 + Windows WebView2 (no Node.js required).".into(),
+        },
+    ])
+}
+
 #[tauri::command]
 pub fn run_python_bulk_rename(script_path: String, target_folder: String) -> Result<String, String> {
     if script_path.trim().is_empty() {

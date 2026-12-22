@@ -11,6 +11,44 @@ import {
   UndoAction,
 } from './types';
 
+interface TauriInternals {
+  invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+}
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: TauriInternals;
+  }
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
+}
+
+function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  return window.__TAURI_INTERNALS__!.invoke<T>(cmd, args);
+}
+
+// Small in-memory data-URL cache for instant arrow navigation inside Tauri desktop builds
+const dataUrlCache = new Map<string, string>();
+const MAX_CACHE_ENTRIES = 120;
+
+function cacheDataUrl(key: string, value: string): string {
+  if (dataUrlCache.has(key)) {
+    dataUrlCache.delete(key);
+  }
+  dataUrlCache.set(key, value);
+  if (dataUrlCache.size > MAX_CACHE_ENTRIES) {
+    const oldest = dataUrlCache.keys().next().value;
+    if (oldest !== undefined) dataUrlCache.delete(oldest);
+  }
+  return value;
+}
+
+export function clearImageDataCache(): void {
+  dataUrlCache.clear();
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json' },
@@ -25,14 +63,21 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getConfig(): Promise<AppConfig> {
+    if (isTauriRuntime()) return tauriInvoke('get_config');
     return requestJson('/api/config');
   },
 
   saveConfig(config: AppConfig): Promise<AppConfig> {
+    if (isTauriRuntime()) return tauriInvoke('save_config', { config });
     return requestJson('/api/config', {
       method: 'PUT',
       body: JSON.stringify(config),
     });
+  },
+
+  pickLibraryFolder(): Promise<string | null> {
+    if (isTauriRuntime()) return tauriInvoke('pick_library_folder');
+    return Promise.resolve(null);
   },
 
   getTree(sort?: DirectorySortOrder): Promise<{
@@ -40,6 +85,7 @@ export const api = {
     recycleBinCount: number;
     libraryPath: string;
   }> {
+    if (isTauriRuntime()) return tauriInvoke('list_tree', { sort: sort ?? null });
     const q = sort ? `?sort=${encodeURIComponent(sort)}` : '';
     return requestJson(`/api/tree${q}`);
   },
@@ -55,6 +101,7 @@ export const api = {
     rebuiltCount: number;
     cacheMaxEdge: number;
   }> {
+    if (isTauriRuntime()) return tauriInvoke('list_folder_photos', { folder, rating });
     const q = new URLSearchParams({ folder, rating });
     return requestJson(`/api/folder/photos?${q.toString()}`);
   },
@@ -71,11 +118,43 @@ export const api = {
     return `/api/photo/image?${q.toString()}`;
   },
 
+  async resolveImageSrc(
+    folder: string,
+    fileName: string,
+    variant: 'small' | 'view' | 'original',
+    cacheKey?: number
+  ): Promise<string> {
+    if (!isTauriRuntime()) {
+      return api.getImageUrl(folder, fileName, variant, cacheKey);
+    }
+    const key = `${folder}|${fileName}|${variant}|${cacheKey ?? 0}`;
+    const hit = dataUrlCache.get(key);
+    if (hit) return hit;
+    const dataUrl = await tauriInvoke<string>('get_photo_data_url', {
+      folder,
+      fileName,
+      variant,
+    });
+    return cacheDataUrl(key, dataUrl);
+  },
+
+  async resolveRecycleBinSrc(recycleId: string): Promise<string> {
+    if (!isTauriRuntime()) {
+      return api.getRecycleBinImageUrl(recycleId);
+    }
+    const key = `bin|${recycleId}`;
+    const hit = dataUrlCache.get(key);
+    if (hit) return hit;
+    const dataUrl = await tauriInvoke<string>('get_recycle_bin_data_url', { recycleId });
+    return cacheDataUrl(key, dataUrl);
+  },
+
   ratePhoto(
     folder: string,
     fileName: string,
     rating: number
   ): Promise<{ exif: ExifMetadata; previousRating: number; undoAction: UndoAction }> {
+    if (isTauriRuntime()) return tauriInvoke('rate_photo', { folder, fileName, rating });
     return requestJson('/api/photo/rate', {
       method: 'POST',
       body: JSON.stringify({ folder, fileName, rating }),
@@ -86,6 +165,7 @@ export const api = {
     folder: string,
     fileName: string
   ): Promise<{ entry: RecycleBinEntry; undoAction: UndoAction }> {
+    if (isTauriRuntime()) return tauriInvoke('delete_photo', { folder, fileName });
     return requestJson('/api/photo/delete', {
       method: 'POST',
       body: JSON.stringify({ folder, fileName }),
@@ -100,14 +180,20 @@ export const api = {
     restoredRating?: number;
     remainingUndo?: number;
   }> {
+    if (isTauriRuntime()) return tauriInvoke('undo_last_action');
     return requestJson('/api/undo', { method: 'POST' });
   },
 
   getUndoHistory(): Promise<{ count: number; top: UndoAction | null }> {
+    if (isTauriRuntime()) return tauriInvoke('get_undo_history');
     return requestJson('/api/undo/history');
   },
 
-  getRecycleBin(): Promise<{ items: RecycleBinEntry[] }> {
+  async getRecycleBin(): Promise<{ items: RecycleBinEntry[] }> {
+    if (isTauriRuntime()) {
+      const items = await tauriInvoke<RecycleBinEntry[]>('list_recycle_bin');
+      return { items };
+    }
     return requestJson('/api/recycle-bin');
   },
 
@@ -116,36 +202,59 @@ export const api = {
   },
 
   restoreRecycleBinItem(recycleId: string): Promise<{ folder: string; fileName: string }> {
+    if (isTauriRuntime()) return tauriInvoke('restore_from_recycle_bin', { recycleId });
     return requestJson('/api/recycle-bin/restore', {
       method: 'POST',
       body: JSON.stringify({ recycleId }),
     });
   },
 
-  deleteRecycleBinItemPermanently(recycleId: string): Promise<{ ok: boolean }> {
+  async deleteRecycleBinItemPermanently(recycleId: string): Promise<{ ok: boolean }> {
+    if (isTauriRuntime()) {
+      await tauriInvoke('delete_recycle_bin_permanently', { recycleId });
+      return { ok: true };
+    }
     return requestJson('/api/recycle-bin/delete', {
       method: 'POST',
       body: JSON.stringify({ recycleId }),
     });
   },
 
-  emptyRecycleBin(): Promise<{ ok: boolean; deletedCount: number }> {
+  async emptyRecycleBin(): Promise<{ ok: boolean; deletedCount: number }> {
+    if (isTauriRuntime()) {
+      const deletedCount = await tauriInvoke<number>('empty_recycle_bin');
+      return { ok: true, deletedCount };
+    }
     return requestJson('/api/recycle-bin/empty', { method: 'POST' });
   },
 
-  getCacheStats(folder?: string): Promise<{ stats: DirectoryCacheStats[] }> {
+  async getCacheStats(folder?: string): Promise<{ stats: DirectoryCacheStats[] }> {
+    if (isTauriRuntime()) {
+      const stats = await tauriInvoke<DirectoryCacheStats[]>('get_cache_stats', {
+        folder: folder ?? null,
+      });
+      return { stats };
+    }
     const q = folder !== undefined ? `?folder=${encodeURIComponent(folder)}` : '';
     return requestJson(`/api/cache/stats${q}`);
   },
 
-  rebuildCache(folder?: string): Promise<{ foldersRebuilt: number; photosRebuilt: number }> {
+  async rebuildCache(folder?: string): Promise<{ foldersRebuilt: number; photosRebuilt: number }> {
+    clearImageDataCache();
+    if (isTauriRuntime()) {
+      return tauriInvoke('rebuild_cache', { folder: folder ?? null });
+    }
     return requestJson('/api/cache/rebuild', {
       method: 'POST',
       body: JSON.stringify(folder !== undefined ? { folder } : {}),
     });
   },
 
-  getRepoInfo(): Promise<{ files: RepoFileInfo[] }> {
+  async getRepoInfo(): Promise<{ files: RepoFileInfo[] }> {
+    if (isTauriRuntime()) {
+      const files = await tauriInvoke<RepoFileInfo[]>('get_repo_info');
+      return { files };
+    }
     return requestJson('/api/repo/info');
   },
 };

@@ -1,7 +1,8 @@
 import { RotateCcw, Trash2 } from 'lucide-react';
 import { useState } from 'react';
-import { api, formatDateShort, formatFileSize } from '../api';
+import { formatDateShort, formatFileSize } from '../api';
 import { RecycleBinEntry } from '../types';
+import { PhotoImage } from './PhotoImage';
 import { StarRating } from './StarRating';
 
 interface RecycleBinViewProps {
@@ -98,10 +99,9 @@ export function RecycleBinView({
               className="px-6 py-3 flex items-center gap-4 hover:bg-[var(--bg-surface)] transition-colors"
             >
               <div className="w-20 h-14 rounded overflow-hidden bg-[var(--bg-subtle)] shrink-0 border border-[var(--border-hairline)]">
-                <img
-                  src={api.getRecycleBinImageUrl(item.recycleId)}
+                <PhotoImage
+                  recycleId={item.recycleId}
                   alt={item.originalFileName}
-                  referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
                 />
               </div>

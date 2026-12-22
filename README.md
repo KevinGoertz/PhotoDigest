@@ -63,7 +63,15 @@ npm run dev
 
 Open `http://localhost:3000`. On first launch, a real sample photo library is seeded inside `./sample-library/` with authentic EXIF metadata and per-directory `image_cache.db` files.
 
-## Building the Native Windows Installer (Tauri 2)
+## Get the Windows Installer (No Node.js or Rust Required)
+
+GitHub Actions automatically builds standalone Windows `.exe` (NSIS) and `.msi` installers on every push to `main` (and via the manual **Run workflow** button):
+
+1. Open your repository on GitHub and click the **Actions** tab.
+2. Select the latest **Windows Installer Build** run (or click **Run workflow**).
+3. Under **Artifacts**, download **FolioLens-Windows-Installers**, unzip it, and run the `.exe` or `.msi` installer on your Windows PC.
+
+### Building Locally (Optional)
 
 1. Install [Rust](https://rustup.rs/), Node.js 20+, and the Windows WebView2 runtime.
 2. Install the Tauri CLI:
@@ -75,7 +83,7 @@ Open `http://localhost:3000`. On first launch, a real sample photo library is se
    cargo tauri build
    ```
 
-The `src-tauri/` directory contains the starter configuration and Rust command module scaffolding matching the frontend API contract.
+The `src-tauri/` directory contains the full native Rust backend (`rusqlite` per-directory `image_cache.db`, lossless EXIF/XMP rating writer, `.recycle_bin` undo/undelete, and native Windows folder picker).
 
 ## Roadmap
 

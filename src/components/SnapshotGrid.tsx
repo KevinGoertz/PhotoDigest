@@ -1,6 +1,7 @@
 import { FolderOpen, Image as ImageIcon } from 'lucide-react';
-import { api, formatFileSize } from '../api';
+import { formatFileSize } from '../api';
 import { CachedImageRecord, RatingFilter } from '../types';
+import { PhotoImage } from './PhotoImage';
 import { StarRating } from './StarRating';
 
 interface SnapshotGridProps {
@@ -81,7 +82,6 @@ export function SnapshotGrid({
     <div className="p-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-5 content-start">
       {photos.map((photo, index) => {
         const isSelected = index === selectedIndex;
-        const imgUrl = api.getImageUrl(folder, photo.fileName, 'small', cacheVersion + photo.modifiedAt);
 
         return (
           <div
@@ -103,11 +103,13 @@ export function SnapshotGrid({
             }`}
           >
             <div className="aspect-[4/3] bg-[var(--bg-subtle)] overflow-hidden relative flex items-center justify-center">
-              <img
-                src={imgUrl}
+              <PhotoImage
+                folder={folder}
+                fileName={photo.fileName}
+                variant="small"
+                cacheKey={cacheVersion + photo.modifiedAt}
                 alt={photo.fileName}
                 loading="lazy"
-                referrerPolicy="no-referrer"
                 className="w-full h-full object-cover transition-transform duration-150 group-hover:scale-[1.015]"
               />
             </div>

@@ -1,6 +1,6 @@
-import { Database, RefreshCw, X } from 'lucide-react';
+import { Database, FolderOpen, RefreshCw, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { api, formatDateShort, formatFileSize } from '../api';
+import { api, formatDateShort, formatFileSize, isTauriRuntime } from '../api';
 import {
   AppConfig,
   DirectoryCacheStats,
@@ -182,13 +182,30 @@ export function SettingsModal({
                 <label htmlFor="library-path-input" className="block text-sm font-medium text-[var(--text-primary)]">
                   Photo Library Path
                 </label>
-                <input
-                  id="library-path-input"
-                  type="text"
-                  value={draft.libraryPath}
-                  onChange={(e) => setDraft((d) => ({ ...d, libraryPath: e.target.value }))}
-                  className="w-full px-3 py-2 text-xs font-mono rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
-                />
+                <div className="flex items-center gap-2">
+                  <input
+                    id="library-path-input"
+                    type="text"
+                    value={draft.libraryPath}
+                    onChange={(e) => setDraft((d) => ({ ...d, libraryPath: e.target.value }))}
+                    className="flex-1 min-w-0 px-3 py-2 text-xs font-mono rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
+                  />
+                  {isTauriRuntime() && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const picked = await api.pickLibraryFolder();
+                        if (picked) {
+                          setDraft((d) => ({ ...d, libraryPath: picked }));
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      Browse…
+                    </button>
+                  )}
+                </div>
                 <p className="text-xs text-[var(--text-muted)]">
                   FolioLens automatically creates <span className="font-mono">.recycle_bin/</span> at the root and an <span className="font-mono">image_cache.db</span> file inside each folder.
                 </p>

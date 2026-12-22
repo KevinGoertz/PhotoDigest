@@ -8,8 +8,9 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect } from 'react';
-import { api, formatDateShort, formatFileSize } from '../api';
+import { api, formatDateShort, formatFileSize, isTauriRuntime } from '../api';
 import { CachedImageRecord } from '../types';
+import { PhotoImage } from './PhotoImage';
 import { StarRating } from './StarRating';
 
 interface ImageViewerProps {
@@ -54,8 +55,12 @@ export function ImageViewer({
       const idx = currentIndex + delta;
       const target = photos[idx];
       if (!target) return;
-      const img = new Image();
-      img.src = api.getImageUrl(folder, target.fileName, 'view', cacheVersion + target.modifiedAt);
+      if (isTauriRuntime()) {
+        api.resolveImageSrc(folder, target.fileName, 'view', cacheVersion + target.modifiedAt).catch(() => {});
+      } else {
+        const img = new Image();
+        img.src = api.getImageUrl(folder, target.fileName, 'view', cacheVersion + target.modifiedAt);
+      }
     });
   }, [folder, photos, currentIndex, cacheVersion]);
 
@@ -76,7 +81,6 @@ export function ImageViewer({
     );
   }
 
-  const previewUrl = api.getImageUrl(folder, photo.fileName, 'view', cacheVersion + photo.modifiedAt);
   const exif = photo.exif;
 
   return (
@@ -84,11 +88,14 @@ export function ImageViewer({
       {/* Main Viewing Stage */}
       <div className="flex-1 flex flex-col min-w-0 relative">
         <div className="flex-1 relative flex items-center justify-center overflow-hidden p-4 select-none">
-          <img
-            key={previewUrl}
-            src={previewUrl}
+          <PhotoImage
+            key={`${folder}|${photo.fileName}|${cacheVersion + photo.modifiedAt}`}
+            folder={folder}
+            fileName={photo.fileName}
+            variant="view"
+            cacheKey={cacheVersion + photo.modifiedAt}
             alt={photo.fileName}
-            referrerPolicy="no-referrer"
+            loading="eager"
             className="max-w-full max-h-full object-contain rounded-[2px] shadow-2xl"
           />
 
