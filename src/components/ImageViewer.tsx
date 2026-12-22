@@ -28,6 +28,7 @@ interface ImageViewerProps {
   onDelete: () => void;
   onUndo: () => void;
   onBackToGrid: () => void;
+  onPhotoMetaLoaded?: (fileName: string, meta: CachedImageRecord) => void;
 }
 
 export function ImageViewer({
@@ -45,6 +46,7 @@ export function ImageViewer({
   onDelete,
   onUndo,
   onBackToGrid,
+  onPhotoMetaLoaded,
 }: ImageViewerProps) {
   const photo = photos[currentIndex];
 
@@ -56,13 +58,20 @@ export function ImageViewer({
       const target = photos[idx];
       if (!target) return;
       if (isTauriRuntime()) {
-        api.resolveImageSrc(folder, target.fileName, 'view', cacheVersion + target.modifiedAt).catch(() => {});
+        api
+          .resolveImageWithMeta(folder, target.fileName, 'view', cacheVersion + target.modifiedAt)
+          .then((res) => {
+            if (res.meta && onPhotoMetaLoaded) {
+              onPhotoMetaLoaded(target.fileName, res.meta);
+            }
+          })
+          .catch(() => {});
       } else {
         const img = new Image();
         img.src = api.getImageUrl(folder, target.fileName, 'view', cacheVersion + target.modifiedAt);
       }
     });
-  }, [folder, photos, currentIndex, cacheVersion]);
+  }, [folder, photos, currentIndex, cacheVersion, onPhotoMetaLoaded]);
 
   if (!photo) {
     return (
@@ -96,6 +105,11 @@ export function ImageViewer({
             cacheKey={cacheVersion + photo.modifiedAt}
             alt={photo.fileName}
             loading="eager"
+            onMetaLoaded={
+              onPhotoMetaLoaded
+                ? (meta) => onPhotoMetaLoaded(photo.fileName, meta)
+                : undefined
+            }
             className="max-w-full max-h-full object-contain rounded-[2px] shadow-2xl"
           />
 

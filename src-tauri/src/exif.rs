@@ -626,6 +626,68 @@ fn atomic_write(file_path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn read_app1_segments_streaming(file_path: &Path) -> Option<Vec<Vec<u8>>> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    let file = fs::File::open(file_path).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+
+    let mut soi = [0u8; 2];
+    reader.read_exact(&mut soi).ok()?;
+    if soi != [0xff, 0xd8] {
+        return None;
+    }
+
+    let mut app1_payloads = Vec::new();
+    // Hard safety cap so malformed files can never loop far into a huge file
+    for _ in 0..64 {
+        let mut b = [0u8; 1];
+        if reader.read_exact(&mut b).is_err() {
+            break;
+        }
+        if b[0] != 0xff {
+            break;
+        }
+        let mut marker = [0u8; 1];
+        loop {
+            if reader.read_exact(&mut marker).is_err() {
+                return Some(app1_payloads);
+            }
+            if marker[0] != 0xff {
+                break;
+            }
+        }
+        let m = marker[0];
+        if m == 0xda || m == 0xd9 {
+            break;
+        }
+        if m == 0x01 || (0xd0..=0xd7).contains(&m) {
+            continue;
+        }
+        let mut len_bytes = [0u8; 2];
+        if reader.read_exact(&mut len_bytes).is_err() {
+            break;
+        }
+        let len = u16::from_be_bytes(len_bytes) as usize;
+        if len < 2 {
+            break;
+        }
+        let payload_len = len - 2;
+        if m == 0xe1 && payload_len <= 1024 * 1024 {
+            let mut payload = vec![0u8; payload_len];
+            if reader.read_exact(&mut payload).is_ok() {
+                app1_payloads.push(payload);
+            } else {
+                break;
+            }
+        } else if reader.seek(SeekFrom::Current(payload_len as i64)).is_err() {
+            break;
+        }
+    }
+
+    Some(app1_payloads)
+}
+
 pub fn read_exif_metadata(file_path: &Path) -> ExifMetadata {
     let ext = file_path
         .extension()
@@ -636,24 +698,19 @@ pub fn read_exif_metadata(file_path: &Path) -> ExifMetadata {
         return ExifMetadata::default();
     }
 
-    let Ok(buf) = fs::read(file_path) else {
-        return ExifMetadata::default();
-    };
-    let Some((segments, _)) = parse_jpeg_segments(&buf) else {
+    let Some(app1_payloads) = read_app1_segments_streaming(file_path) else {
         return ExifMetadata::default();
     };
 
     let mut meta = ExifMetadata::default();
     let mut xmp_rating: Option<u8> = None;
 
-    for seg in &segments {
-        if seg.marker == 0xe1 {
-            if seg.payload.starts_with(EXIF_HEADER) {
-                let parsed = parse_exif_payload(&seg.payload);
-                meta = parsed;
-            } else if seg.payload.starts_with(XMP_HEADER) {
-                xmp_rating = parse_xmp_rating(&seg.payload);
-            }
+    for payload in &app1_payloads {
+        if payload.starts_with(EXIF_HEADER) {
+            let parsed = parse_exif_payload(payload);
+            meta = parsed;
+        } else if payload.starts_with(XMP_HEADER) {
+            xmp_rating = parse_xmp_rating(payload);
         }
     }
 

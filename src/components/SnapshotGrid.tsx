@@ -1,4 +1,4 @@
-import { FolderOpen, Image as ImageIcon } from 'lucide-react';
+import { AlertCircle, FolderOpen, Image as ImageIcon, RefreshCw } from 'lucide-react';
 import { formatFileSize } from '../api';
 import { CachedImageRecord, RatingFilter } from '../types';
 import { PhotoImage } from './PhotoImage';
@@ -9,13 +9,16 @@ interface SnapshotGridProps {
   photos: CachedImageRecord[];
   selectedIndex: number;
   loading: boolean;
+  error?: string | null;
   ratingFilter: RatingFilter;
   totalInFolder: number;
   cacheVersion: number;
   onSelectIndex: (index: number) => void;
   onOpenViewer: (index: number) => void;
   onRatePhoto: (index: number, rating: number) => void;
+  onPhotoMetaLoaded?: (fileName: string, meta: CachedImageRecord) => void;
   onClearFilter: () => void;
+  onRetry?: () => void;
 }
 
 export function SnapshotGrid({
@@ -23,13 +26,16 @@ export function SnapshotGrid({
   photos,
   selectedIndex,
   loading,
+  error,
   ratingFilter,
   totalInFolder,
   cacheVersion,
   onSelectIndex,
   onOpenViewer,
   onRatePhoto,
+  onPhotoMetaLoaded,
   onClearFilter,
+  onRetry,
 }: SnapshotGridProps) {
   if (loading) {
     return (
@@ -41,6 +47,32 @@ export function SnapshotGrid({
             <div className="h-3 w-1/2 rounded bg-[var(--bg-subtle)] animate-pulse" />
           </div>
         ))}
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center p-12 text-center">
+        <div className="w-12 h-12 rounded-md bg-[var(--danger-soft)] flex items-center justify-center mb-4">
+          <AlertCircle className="w-5 h-5 text-[var(--danger)]" />
+        </div>
+        <h3 className="text-base font-semibold text-[var(--text-primary)] mb-1">
+          Unable to open folder
+        </h3>
+        <p className="text-xs font-mono text-[var(--text-secondary)] max-w-lg break-words bg-[var(--bg-subtle)] border border-[var(--border-hairline)] rounded-md px-3 py-2 mt-1">
+          {error}
+        </p>
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Retry
+          </button>
+        )}
       </div>
     );
   }
@@ -110,6 +142,11 @@ export function SnapshotGrid({
                 cacheKey={cacheVersion + photo.modifiedAt}
                 alt={photo.fileName}
                 loading="lazy"
+                onMetaLoaded={
+                  onPhotoMetaLoaded
+                    ? (meta) => onPhotoMetaLoaded(photo.fileName, meta)
+                    : undefined
+                }
                 className="w-full h-full object-cover transition-transform duration-150 group-hover:scale-[1.015]"
               />
             </div>

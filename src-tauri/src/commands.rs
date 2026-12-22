@@ -5,7 +5,7 @@
 // even when pointed at massive multi-terabyte photo archives.
 
 use crate::cache::{
-    encode_resized_jpeg, file_mtime_ms, get_cached_thumbnail_blob, get_directory_cache_stats,
+    encode_resized_jpeg, file_mtime_ms, get_cached_thumbnail_and_meta, get_directory_cache_stats,
     list_folder_fast, list_image_files_on_disk, remove_cache_entry, sync_directory_cache,
     update_cache_rating, CachedImageRecord, DirectoryCacheStats, CACHE_DB_FILENAME,
 };
@@ -43,6 +43,13 @@ pub struct DirectoryNode {
     pub has_cache_db: bool,
     pub has_children: bool,
     pub children: Vec<DirectoryNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoPayload {
+    pub data_url: String,
+    pub meta: Option<CachedImageRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,10 +240,8 @@ fn ensure_recycle_bin(library_root: &Path) -> Result<PathBuf, String> {
 }
 
 fn load_manifest(library_root: &Path) -> Vec<RecycleBinEntry> {
-    let Ok(bin) = ensure_recycle_bin(library_root) else {
-        return Vec::new();
-    };
-    let Ok(text) = fs::read_to_string(bin.join(MANIFEST_FILE)) else {
+    let manifest_path = library_root.join(RECYCLE_BIN_DIR).join(MANIFEST_FILE);
+    let Ok(text) = fs::read_to_string(&manifest_path) else {
         return Vec::new();
     };
     serde_json::from_str(&text).unwrap_or_default()
@@ -325,9 +330,11 @@ fn has_subdirectories(dir: &Path) -> bool {
         return false;
     };
     for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if let Some(name) = entry.file_name().to_str() {
                 if !should_skip_dir_name(name) {
                     return true;
                 }
@@ -344,23 +351,33 @@ fn read_direct_children(abs_dir: &Path, rel_posix: &str, sort_order: &str) -> Ve
         return children;
     };
     for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
             continue;
         }
-        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
             continue;
         };
         if should_skip_dir_name(name) {
             continue;
         }
+        let p = entry.path();
         let child_rel = if rel_posix.is_empty() {
             name.to_string()
         } else {
             format!("{rel_posix}/{name}")
         };
         let photo_count = list_image_files_on_disk(&p).len();
-        let modified_at = file_mtime_ms(&p);
+        let modified_at = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         let has_cache_db = p.join(CACHE_DB_FILENAME).exists();
         let has_children = has_subdirectories(&p);
 
@@ -404,7 +421,7 @@ pub async fn save_config(config: AppConfig) -> Result<AppConfig, String> {
             dir_sort_order: sort,
             python_rename_script_path: config.python_rename_script_path.trim().to_string(),
         };
-        ensure_recycle_bin(lib_path)?;
+        let _ = ensure_recycle_bin(lib_path);
         let json = serde_json::to_string_pretty(&sanitized)
             .map_err(|e| format!("Failed serializing config: {e}"))?;
         fs::write(config_file_path(), json).map_err(|e| format!("Failed saving config: {e}"))?;
@@ -553,7 +570,7 @@ pub async fn get_photo_data_url(
 
         let label = if rel.is_empty() { "/" } else { &rel };
         let v = if variant == "small" { "small" } else { "view" };
-        let blob = get_cached_thumbnail_blob(
+        let (blob, _) = get_cached_thumbnail_and_meta(
             &abs_dir,
             label,
             &file_name,
@@ -562,6 +579,57 @@ pub async fn get_photo_data_url(
             cfg.thumb_quality,
         )?;
         Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)))
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_photo_thumb_and_meta(
+    folder: String,
+    file_name: String,
+    variant: String,
+) -> Result<PhotoPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let (abs_dir, abs_file, rel) =
+            resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
+        if !abs_file.exists() {
+            return Err(format!("File not found: {file_name}"));
+        }
+
+        if variant == "original" {
+            let bytes = fs::read(&abs_file).map_err(|e| format!("Failed reading image: {e}"))?;
+            let ext = abs_file
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("jpg")
+                .to_ascii_lowercase();
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                _ => "image/jpeg",
+            };
+            return Ok(PhotoPayload {
+                data_url: format!("data:{mime};base64,{}", BASE64.encode(&bytes)),
+                meta: None,
+            });
+        }
+
+        let label = if rel.is_empty() { "/" } else { &rel };
+        let v = if variant == "small" { "small" } else { "view" };
+        let (blob, rec) = get_cached_thumbnail_and_meta(
+            &abs_dir,
+            label,
+            &file_name,
+            v,
+            cfg.view_max_edge,
+            cfg.thumb_quality,
+        )?;
+        Ok(PhotoPayload {
+            data_url: format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)),
+            meta: Some(rec),
+        })
     })
     .await
     .map_err(|e| format!("Task failed: {e}"))?

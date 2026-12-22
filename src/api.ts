@@ -29,19 +29,36 @@ function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>
   return window.__TAURI_INTERNALS__!.invoke<T>(cmd, args);
 }
 
+export interface ImageWithMeta {
+  src: string;
+  meta?: CachedImageRecord;
+}
+
+class ImageLoadCancelledError extends Error {
+  constructor() {
+    super('Image load cancelled');
+    this.name = 'ImageLoadCancelledError';
+  }
+}
+
+export function isImageLoadCancelled(err: unknown): boolean {
+  return err instanceof ImageLoadCancelledError || (err instanceof Error && err.name === 'ImageLoadCancelledError');
+}
+
 // Small in-memory data-URL cache for instant arrow navigation inside Tauri desktop builds
-const dataUrlCache = new Map<string, string>();
+const dataUrlCache = new Map<string, ImageWithMeta>();
 const MAX_CACHE_ENTRIES = 120;
 
-// Priority concurrency limiter so large folders fill in smoothly without saturating CPU/disk
+// Priority concurrency limiter so large folders fill in smoothly without saturating CPU/SMB
 const MAX_CONCURRENT_IMAGE_LOADS = 4;
 let activeImageLoads = 0;
 interface QueuedLoad {
   run: () => void;
+  cancel: () => void;
   highPriority: boolean;
 }
 const imageLoadQueue: QueuedLoad[] = [];
-const inFlightLoads = new Map<string, Promise<string>>();
+const inFlightLoads = new Map<string, Promise<ImageWithMeta>>();
 
 function pumpImageQueue(): void {
   while (activeImageLoads < MAX_CONCURRENT_IMAGE_LOADS && imageLoadQueue.length > 0) {
@@ -51,7 +68,7 @@ function pumpImageQueue(): void {
   }
 }
 
-function enqueueImageLoad(highPriority: boolean, task: () => Promise<string>): Promise<string> {
+function enqueueImageLoad(highPriority: boolean, task: () => Promise<ImageWithMeta>): Promise<ImageWithMeta> {
   return new Promise((resolve, reject) => {
     const item: QueuedLoad = {
       highPriority,
@@ -63,6 +80,7 @@ function enqueueImageLoad(highPriority: boolean, task: () => Promise<string>): P
             pumpImageQueue();
           });
       },
+      cancel: () => reject(new ImageLoadCancelledError()),
     };
     if (highPriority) {
       imageLoadQueue.unshift(item);
@@ -73,7 +91,7 @@ function enqueueImageLoad(highPriority: boolean, task: () => Promise<string>): P
   });
 }
 
-function cacheDataUrl(key: string, value: string): string {
+function cacheImageEntry(key: string, value: ImageWithMeta): ImageWithMeta {
   if (dataUrlCache.has(key)) {
     dataUrlCache.delete(key);
   }
@@ -87,7 +105,11 @@ function cacheDataUrl(key: string, value: string): string {
 
 export function clearImageDataCache(): void {
   dataUrlCache.clear();
-  imageLoadQueue.length = 0;
+  while (imageLoadQueue.length > 0) {
+    const item = imageLoadQueue.shift()!;
+    item.cancel();
+  }
+  inFlightLoads.clear();
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -169,14 +191,14 @@ export const api = {
     return `/api/photo/image?${q.toString()}`;
   },
 
-  async resolveImageSrc(
+  async resolveImageWithMeta(
     folder: string,
     fileName: string,
     variant: 'small' | 'view' | 'original',
     cacheKey?: number
-  ): Promise<string> {
+  ): Promise<ImageWithMeta> {
     if (!isTauriRuntime()) {
-      return api.getImageUrl(folder, fileName, variant, cacheKey);
+      return { src: api.getImageUrl(folder, fileName, variant, cacheKey) };
     }
     const key = `${folder}|${fileName}|${variant}|${cacheKey ?? 0}`;
     const hit = dataUrlCache.get(key);
@@ -187,12 +209,18 @@ export const api = {
 
     const highPriority = variant === 'view' || variant === 'original';
     const promise = enqueueImageLoad(highPriority, async () => {
-      const dataUrl = await tauriInvoke<string>('get_photo_data_url', {
-        folder,
-        fileName,
-        variant,
+      const payload = await tauriInvoke<{ dataUrl: string; meta: CachedImageRecord | null }>(
+        'get_photo_thumb_and_meta',
+        {
+          folder,
+          fileName,
+          variant,
+        }
+      );
+      return cacheImageEntry(key, {
+        src: payload.dataUrl,
+        meta: payload.meta ?? undefined,
       });
-      return cacheDataUrl(key, dataUrl);
     }).finally(() => {
       inFlightLoads.delete(key);
     });
@@ -201,18 +229,28 @@ export const api = {
     return promise;
   },
 
+  async resolveImageSrc(
+    folder: string,
+    fileName: string,
+    variant: 'small' | 'view' | 'original',
+    cacheKey?: number
+  ): Promise<string> {
+    const res = await api.resolveImageWithMeta(folder, fileName, variant, cacheKey);
+    return res.src;
+  },
+
   async resolveRecycleBinSrc(recycleId: string): Promise<string> {
     if (!isTauriRuntime()) {
       return api.getRecycleBinImageUrl(recycleId);
     }
     const key = `bin|${recycleId}`;
     const hit = dataUrlCache.get(key);
-    if (hit) return hit;
-    const dataUrl = await enqueueImageLoad(false, async () => {
+    if (hit) return hit.src;
+    const entry = await enqueueImageLoad(false, async () => {
       const url = await tauriInvoke<string>('get_recycle_bin_data_url', { recycleId });
-      return cacheDataUrl(key, url);
+      return cacheImageEntry(key, { src: url });
     });
-    return dataUrl;
+    return entry.src;
   },
 
   ratePhoto(

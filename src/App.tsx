@@ -76,6 +76,7 @@ export default function App() {
   const [dbSizeBytes, setDbSizeBytes] = useState(0);
   const [cacheVersion, setCacheVersion] = useState(1);
   const [loadingPhotos, setLoadingPhotos] = useState(true);
+  const [folderError, setFolderError] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [showExif, setShowExif] = useState(true);
 
@@ -119,6 +120,7 @@ export default function App() {
     async (folder: string, filter: RatingFilter, focusFileName?: string) => {
       const reqId = ++folderReqIdRef.current;
       setLoadingPhotos(true);
+      setFolderError(null);
       try {
         const res = await api.getFolderPhotos(folder, filter);
         if (reqId !== folderReqIdRef.current) return;
@@ -133,7 +135,12 @@ export default function App() {
         }
       } catch (err) {
         if (reqId !== folderReqIdRef.current) return;
-        showToast(err instanceof Error ? err.message : 'Unable to load folder');
+        const msg = err instanceof Error ? err.message : 'Unable to load folder';
+        setPhotos([]);
+        setTotalInFolder(0);
+        setDbSizeBytes(0);
+        setFolderError(msg);
+        showToast(msg);
       } finally {
         if (reqId === folderReqIdRef.current) {
           setLoadingPhotos(false);
@@ -142,6 +149,35 @@ export default function App() {
     },
     [showToast]
   );
+
+  const handlePhotoMetaLoaded = useCallback((fileName: string, meta: CachedImageRecord) => {
+    setPhotos((prev) => {
+      const idx = prev.findIndex((p) => p.fileName === fileName);
+      if (idx === -1) return prev;
+      const cur = prev[idx];
+      if (
+        cur.rating === meta.rating &&
+        cur.width === meta.width &&
+        cur.height === meta.height &&
+        cur.updatedAt === meta.updatedAt &&
+        cur.dateTaken === meta.dateTaken
+      ) {
+        return prev;
+      }
+      const next = prev.slice();
+      next[idx] = {
+        ...cur,
+        rating: meta.rating,
+        width: meta.width,
+        height: meta.height,
+        dateTaken: meta.dateTaken,
+        exif: meta.exif,
+        cacheMaxEdge: meta.cacheMaxEdge,
+        updatedAt: meta.updatedAt,
+      };
+      return next;
+    });
+  }, []);
 
   const loadRecycleBin = useCallback(async () => {
     setLoadingRecycle(true);
@@ -172,7 +208,9 @@ export default function App() {
         setSelectedFolder(firstFolder);
         await Promise.all([loadFolder(firstFolder, 'all'), refreshUndoCount()]);
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to initialize library');
+        const msg = err instanceof Error ? err.message : 'Failed to initialize library';
+        setFolderError(msg);
+        showToast(msg);
         setLoadingPhotos(false);
       }
     })();
@@ -361,19 +399,37 @@ export default function App() {
       setConfig(saved);
       clearImageDataCache();
       setCacheVersion((v) => v + 1);
-      const root = await refreshTree(saved.dirSortOrder);
-      if (pathChanged) {
-        setExpandedPaths(new Set(['']));
-        const target = findFirstFolderWithPhotos(root) ?? '';
-        setIsRecycleBinSelected(false);
-        setSelectedFolder(target);
-        setRatingFilter('all');
-        setSelectedIndex(0);
-        await loadFolder(target, 'all');
-      } else if (!isRecycleBinSelected) {
-        await loadFolder(selectedFolder, ratingFilter);
-      }
+      setFolderError(null);
       showToast('Settings saved');
+
+      // Refresh tree and folder asynchronously so the Settings modal closes immediately
+      void (async () => {
+        try {
+          if (pathChanged) {
+            setLoadingPhotos(true);
+            setPhotos([]);
+            setTotalInFolder(0);
+            setDbSizeBytes(0);
+            setIsRecycleBinSelected(false);
+            setRatingFilter('all');
+            setSelectedIndex(0);
+            setExpandedPaths(new Set(['']));
+          }
+          const root = await refreshTree(saved.dirSortOrder);
+          if (pathChanged) {
+            const target = findFirstFolderWithPhotos(root) ?? '';
+            setSelectedFolder(target);
+            await loadFolder(target, 'all');
+          } else if (!isRecycleBinSelected) {
+            await loadFolder(selectedFolder, ratingFilter);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Unable to load library';
+          setFolderError(msg);
+          setLoadingPhotos(false);
+          showToast(msg);
+        }
+      })();
     },
     [config.libraryPath, refreshTree, loadFolder, isRecycleBinSelected, selectedFolder, ratingFilter, showToast]
   );
@@ -700,6 +756,7 @@ export default function App() {
               onDelete={handleDeleteCurrent}
               onUndo={handleUndo}
               onBackToGrid={() => setViewMode('grid')}
+              onPhotoMetaLoaded={handlePhotoMetaLoaded}
             />
           ) : (
             <div className="flex-1 overflow-y-auto flex flex-col">
@@ -708,6 +765,7 @@ export default function App() {
                 photos={photos}
                 selectedIndex={selectedIndex}
                 loading={loadingPhotos}
+                error={folderError}
                 ratingFilter={ratingFilter}
                 totalInFolder={totalInFolder}
                 cacheVersion={cacheVersion}
@@ -717,7 +775,9 @@ export default function App() {
                   setViewMode('viewer');
                 }}
                 onRatePhoto={(idx, r) => handleRatePhoto(idx, r, false)}
+                onPhotoMetaLoaded={handlePhotoMetaLoaded}
                 onClearFilter={() => handleFilterChange('all')}
+                onRetry={() => loadFolder(selectedFolder, ratingFilter)}
               />
             </div>
           )}

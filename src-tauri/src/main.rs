@@ -18,6 +18,7 @@ fn main() {
             commands::list_folder_children,
             commands::list_folder_photos,
             commands::get_photo_data_url,
+            commands::get_photo_thumb_and_meta,
             commands::rate_photo,
             commands::delete_photo,
             commands::undo_last_action,
