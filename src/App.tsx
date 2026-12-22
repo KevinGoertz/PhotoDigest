@@ -155,11 +155,14 @@ export default function App() {
       const idx = prev.findIndex((p) => p.fileName === fileName);
       if (idx === -1) return prev;
       const cur = prev[idx];
+      const nextWidth = meta.width > 0 ? meta.width : cur.width;
+      const nextHeight = meta.height > 0 ? meta.height : cur.height;
+      const nextUpdatedAt = meta.updatedAt > 0 ? meta.updatedAt : cur.updatedAt;
       if (
         cur.rating === meta.rating &&
-        cur.width === meta.width &&
-        cur.height === meta.height &&
-        cur.updatedAt === meta.updatedAt &&
+        cur.width === nextWidth &&
+        cur.height === nextHeight &&
+        cur.updatedAt === nextUpdatedAt &&
         cur.dateTaken === meta.dateTaken
       ) {
         return prev;
@@ -168,12 +171,12 @@ export default function App() {
       next[idx] = {
         ...cur,
         rating: meta.rating,
-        width: meta.width,
-        height: meta.height,
-        dateTaken: meta.dateTaken,
+        width: nextWidth,
+        height: nextHeight,
+        dateTaken: meta.dateTaken || cur.dateTaken,
         exif: meta.exif,
-        cacheMaxEdge: meta.cacheMaxEdge,
-        updatedAt: meta.updatedAt,
+        cacheMaxEdge: meta.cacheMaxEdge || cur.cacheMaxEdge,
+        updatedAt: nextUpdatedAt,
       };
       return next;
     });
@@ -550,7 +553,7 @@ export default function App() {
       <header className="h-12 px-4 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-8 shrink-0">
         <div className="flex items-center gap-3 min-w-0 shrink-0">
           <span className="font-display font-bold text-[15px] tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0">
-            FolioLens
+            PhotoDigest
           </span>
         </div>
 

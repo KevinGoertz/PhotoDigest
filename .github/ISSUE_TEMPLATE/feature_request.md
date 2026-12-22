@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Propose an improvement or new capability for FolioLens
+about: Propose an improvement or new capability for PhotoDigest
 title: "[Feature] "
 labels: enhancement
 ---

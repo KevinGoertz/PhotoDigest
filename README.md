@@ -1,4 +1,4 @@
-# FolioLens
+# PhotoDigest
 
 A fast, open-source picture library manager built for reviewing, rating, and managing large local photo archives on Windows.
 
@@ -69,7 +69,7 @@ GitHub Actions automatically builds standalone Windows `.exe` (NSIS) and `.msi` 
 
 1. Open your repository on GitHub and click the **Actions** tab.
 2. Select the latest **Windows Installer Build** run (or click **Run workflow**).
-3. Under **Artifacts**, download **FolioLens-Windows-Installers**, unzip it, and run the `.exe` or `.msi` installer on your Windows PC.
+3. Under **Artifacts**, download **PhotoDigest-Windows-Installers**, unzip it, and run the `.exe` or `.msi` installer on your Windows PC.
 
 ### Building Locally (Optional)
 

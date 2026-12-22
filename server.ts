@@ -1,6 +1,6 @@
 /**
  * SPDX-License-Identifier: GPL-2.0-only
- * FolioLens development & preview server (Express + Vite middleware).
+ * PhotoDigest development & preview server (Express + Vite middleware).
  */
 
 import dotenv from 'dotenv';
@@ -272,11 +272,11 @@ async function startServer(): Promise<void> {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`FolioLens server listening on http://localhost:${PORT}`);
+    console.log(`PhotoDigest server listening on http://localhost:${PORT}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start FolioLens server:', err);
+  console.error('Failed to start PhotoDigest server:', err);
   process.exit(1);
 });

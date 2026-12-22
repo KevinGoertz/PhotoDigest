@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Native Windows desktop entry point for FolioLens (Tauri 2).
+// Native Windows desktop entry point for PhotoDigest (Tauri 2).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -34,5 +34,5 @@ fn main() {
             commands::run_python_bulk_rename,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running FolioLens");
+        .expect("error while running PhotoDigest");
 }

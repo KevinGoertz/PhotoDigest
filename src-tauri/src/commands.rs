@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Native Tauri 2 command backend for FolioLens on Windows.
+// Native Tauri 2 command backend for PhotoDigest on Windows.
 // Every filesystem / SQLite / image command is `async` and executed via
 // `tauri::async_runtime::spawn_blocking` so the WebView2 UI thread NEVER freezes,
 // even when pointed at massive multi-terabyte photo archives.
 
 use crate::cache::{
-    encode_resized_jpeg, file_mtime_ms, get_cached_thumbnail_and_meta, get_directory_cache_stats,
-    list_folder_fast, list_image_files_on_disk, remove_cache_entry, sync_directory_cache,
-    update_cache_rating, CachedImageRecord, DirectoryCacheStats, CACHE_DB_FILENAME,
+    encode_and_store_from_bytes, encode_resized_jpeg, file_mtime_ms, get_cached_thumbnail_and_meta,
+    get_directory_cache_stats, list_folder_fast, list_image_files_on_disk,
+    lookup_cached_thumbnail_and_meta, remove_cache_entry, sync_directory_cache,
+    try_claim_cache_job, update_cache_rating, CachedImageRecord, DirectoryCacheStats,
+    CACHE_DB_FILENAME,
 };
-use crate::exif::{read_exif_metadata, write_exif_rating, ExifMetadata};
+use crate::exif::{read_exif_metadata, read_exif_metadata_from_bytes, write_exif_rating, ExifMetadata};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -180,7 +182,7 @@ fn should_skip_dir_name(name: &str) -> bool {
 
 fn app_data_dir() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("FolioLens");
+    let dir = base.join("PhotoDigest");
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -584,6 +586,19 @@ pub async fn get_photo_data_url(
     .map_err(|e| format!("Task failed: {e}"))?
 }
 
+fn image_mime_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("jpg")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        _ => "image/jpeg",
+    }
+}
+
 #[tauri::command]
 pub async fn get_photo_thumb_and_meta(
     folder: String,
@@ -600,16 +615,7 @@ pub async fn get_photo_thumb_and_meta(
 
         if variant == "original" {
             let bytes = fs::read(&abs_file).map_err(|e| format!("Failed reading image: {e}"))?;
-            let ext = abs_file
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("jpg")
-                .to_ascii_lowercase();
-            let mime = match ext.as_str() {
-                "png" => "image/png",
-                "webp" => "image/webp",
-                _ => "image/jpeg",
-            };
+            let mime = image_mime_for_path(&abs_file);
             return Ok(PhotoPayload {
                 data_url: format!("data:{mime};base64,{}", BASE64.encode(&bytes)),
                 meta: None,
@@ -617,12 +623,92 @@ pub async fn get_photo_thumb_and_meta(
         }
 
         let label = if rel.is_empty() { "/" } else { &rel };
-        let v = if variant == "small" { "small" } else { "view" };
+
+        // Fast path for Single-Image Viewer:
+        //   1. Serve cached blob instantly if present and fresh.
+        //   2. On cache miss, send the raw image immediately (decoded natively by WebView2 GPU)
+        //      and transcode small+view previews to image_cache.db in the background from the
+        //      exact same in-memory bytes (zero second SMB read!).
+        if variant != "small" {
+            let fs_meta = fs::metadata(&abs_file).map_err(|e| format!("Stat failed: {e}"))?;
+            let fsize = fs_meta.len();
+            let mtime = fs_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+
+            if let Some((blob, rec)) = lookup_cached_thumbnail_and_meta(
+                &abs_dir,
+                &file_name,
+                fsize,
+                mtime,
+                "view",
+                cfg.view_max_edge,
+            ) {
+                return Ok(PhotoPayload {
+                    data_url: format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)),
+                    meta: Some(rec),
+                });
+            }
+
+            let bytes = fs::read(&abs_file).map_err(|e| format!("Failed reading image: {e}"))?;
+            let mime = image_mime_for_path(&abs_file);
+            let exif = read_exif_metadata_from_bytes(&abs_file, &bytes);
+            let date_taken = exif.date_time_original.clone().unwrap_or_else(|| {
+                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(mtime)
+                    .map(|d| d.to_rfc3339())
+                    .unwrap_or_default()
+            });
+            let data_url = format!("data:{mime};base64,{}", BASE64.encode(&bytes));
+
+            let prelim_rec = CachedImageRecord {
+                file_name: file_name.clone(),
+                file_size: fsize,
+                modified_at: mtime,
+                rating: exif.rating,
+                width: 0,
+                height: 0,
+                date_taken,
+                exif: exif.clone(),
+                cache_max_edge: cfg.view_max_edge,
+                updated_at: 0,
+            };
+
+            if let Some(guard) = try_claim_cache_job(&abs_file) {
+                let bg_dir = abs_dir;
+                let bg_label = label.to_string();
+                let bg_file_name = file_name;
+                let bg_max_edge = cfg.view_max_edge;
+                let bg_quality = cfg.thumb_quality;
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _guard = guard;
+                    let _ = encode_and_store_from_bytes(
+                        &bg_dir,
+                        &bg_label,
+                        &bg_file_name,
+                        &bytes,
+                        fsize,
+                        mtime,
+                        exif,
+                        bg_max_edge,
+                        bg_quality,
+                    );
+                });
+            }
+
+            return Ok(PhotoPayload {
+                data_url,
+                meta: Some(prelim_rec),
+            });
+        }
+
         let (blob, rec) = get_cached_thumbnail_and_meta(
             &abs_dir,
             label,
             &file_name,
-            v,
+            "small",
             cfg.view_max_edge,
             cfg.thumb_quality,
         )?;

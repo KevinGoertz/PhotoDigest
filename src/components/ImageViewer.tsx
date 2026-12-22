@@ -50,27 +50,36 @@ export function ImageViewer({
 }: ImageViewerProps) {
   const photo = photos[currentIndex];
 
-  // Background preload adjacent cached preview images for instant keyboard triage
+  // Background preload adjacent images after a brief settle so rapid arrow navigation stays instant
   useEffect(() => {
-    const offsets = [-1, 1, 2];
-    offsets.forEach((delta) => {
-      const idx = currentIndex + delta;
-      const target = photos[idx];
-      if (!target) return;
-      if (isTauriRuntime()) {
-        api
-          .resolveImageWithMeta(folder, target.fileName, 'view', cacheVersion + target.modifiedAt)
-          .then((res) => {
-            if (res.meta && onPhotoMetaLoaded) {
-              onPhotoMetaLoaded(target.fileName, res.meta);
-            }
-          })
-          .catch(() => {});
-      } else {
-        const img = new Image();
-        img.src = api.getImageUrl(folder, target.fileName, 'view', cacheVersion + target.modifiedAt);
-      }
-    });
+    const timer = window.setTimeout(() => {
+      const offsets = [1, -1];
+      offsets.forEach((delta) => {
+        const idx = currentIndex + delta;
+        const target = photos[idx];
+        if (!target) return;
+        if (isTauriRuntime()) {
+          api
+            .resolveImageWithMeta(
+              folder,
+              target.fileName,
+              'view',
+              cacheVersion + target.modifiedAt,
+              'preload'
+            )
+            .then((res) => {
+              if (res.meta && onPhotoMetaLoaded) {
+                onPhotoMetaLoaded(target.fileName, res.meta);
+              }
+            })
+            .catch(() => {});
+        } else {
+          const img = new Image();
+          img.src = api.getImageUrl(folder, target.fileName, 'view', cacheVersion + target.modifiedAt);
+        }
+      });
+    }, 120);
+    return () => window.clearTimeout(timer);
   }, [folder, photos, currentIndex, cacheVersion, onPhotoMetaLoaded]);
 
   if (!photo) {

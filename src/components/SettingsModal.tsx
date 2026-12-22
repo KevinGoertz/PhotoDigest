@@ -136,7 +136,7 @@ export function SettingsModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="FolioLens Settings"
+      aria-label="PhotoDigest Settings"
       onClick={onClose}
     >
       <div
@@ -220,7 +220,7 @@ export function SettingsModal({
                   )}
                 </div>
                 <p className="text-xs text-[var(--text-muted)]">
-                  FolioLens automatically creates <span className="font-mono">.recycle_bin/</span> at the root and an <span className="font-mono">image_cache.db</span> file inside each folder.
+                  PhotoDigest automatically creates <span className="font-mono">.recycle_bin/</span> at the root and an <span className="font-mono">image_cache.db</span> file inside each folder.
                 </p>
               </div>
 
@@ -433,7 +433,7 @@ export function SettingsModal({
                   className="w-full px-3 py-2 text-xs font-mono rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
                 />
                 <p className="text-xs text-[var(--text-muted)]">
-                  In the native Windows Tauri 2 build, FolioLens stores this path to launch your existing bulk rename script against the active folder and automatically reconcile <span className="font-mono">image_cache.db</span> afterward.
+                  In the native Windows Tauri 2 build, PhotoDigest stores this path to launch your existing bulk rename script against the active folder and automatically reconcile <span className="font-mono">image_cache.db</span> afterward.
                 </p>
               </div>
 

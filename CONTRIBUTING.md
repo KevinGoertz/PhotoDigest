@@ -1,6 +1,6 @@
-# Contributing to FolioLens
+# Contributing to PhotoDigest
 
-Thank you for your interest in contributing to **FolioLens**! Every contribution helps make local picture archive management faster, safer, and more reliable.
+Thank you for your interest in contributing to **PhotoDigest**! Every contribution helps make local picture archive management faster, safer, and more reliable.
 
 ## Licensing
 

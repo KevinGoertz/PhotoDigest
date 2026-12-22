@@ -68,8 +68,8 @@ export interface UndoAction {
 
 const RECYCLE_BIN_DIR = '.recycle_bin';
 const MANIFEST_FILE = 'manifest.json';
-const CONFIG_FILE = path.resolve(process.cwd(), '.foliolens-config.json');
-const UNDO_FILE = path.resolve(process.cwd(), '.foliolens-undo.json');
+const CONFIG_FILE = path.resolve(process.cwd(), '.photodigest-config.json');
+const UNDO_FILE = path.resolve(process.cwd(), '.photodigest-undo.json');
 const DEFAULT_LIBRARY_ROOT = path.resolve(process.cwd(), 'sample-library');
 const GENERATED_IMAGES_DIR = path.resolve(process.cwd(), 'src/assets/images');
 

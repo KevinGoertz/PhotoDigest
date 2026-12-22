@@ -65,6 +65,33 @@ fn get_dir_lock(dir_path: &Path) -> Arc<Mutex<()>> {
         .clone()
 }
 
+fn pending_cache_jobs() -> &'static Mutex<HashSet<PathBuf>> {
+    static JOBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub struct CacheJobGuard {
+    key: PathBuf,
+}
+
+impl Drop for CacheJobGuard {
+    fn drop(&mut self) {
+        let mut set = pending_cache_jobs().lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.key);
+    }
+}
+
+/// Ensures at most one background transcode runs at a time per photo path.
+pub fn try_claim_cache_job(full_path: &Path) -> Option<CacheJobGuard> {
+    let mut set = pending_cache_jobs().lock().unwrap_or_else(|e| e.into_inner());
+    let key = full_path.to_path_buf();
+    if set.contains(&key) {
+        return None;
+    }
+    set.insert(key.clone());
+    Some(CacheJobGuard { key })
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -438,6 +465,155 @@ pub fn sync_directory_cache(
     Ok((records, db_size_bytes, rebuilt_count))
 }
 
+/// Fast read-only cache check (zero image decoding, zero SMB write locks).
+pub fn lookup_cached_thumbnail_and_meta(
+    dir_path: &Path,
+    file_name: &str,
+    fsize: u64,
+    mtime: i64,
+    variant: &str,
+    max_edge: u32,
+) -> Option<(Vec<u8>, CachedImageRecord)> {
+    let col = if variant == "small" {
+        "thumb_small"
+    } else {
+        "thumb_view"
+    };
+
+    let conn = open_db_readonly_if_exists(dir_path)?;
+    let sql = format!(
+        "SELECT {col}, cache_max_edge, file_size, modified_at, rating, width, height, date_taken, exif_json, updated_at
+         FROM images WHERE file_name = ?1"
+    );
+    let row_opt = conn
+        .query_row(&sql, params![file_name], |row| {
+            let blob: Option<Vec<u8>> = row.get(0)?;
+            let c_edge: u32 = row.get(1)?;
+            let c_size: i64 = row.get(2)?;
+            let c_mtime: i64 = row.get(3)?;
+            let rating_val: i64 = row.get(4)?;
+            let width: u32 = row.get(5)?;
+            let height: u32 = row.get(6)?;
+            let date_taken: String = row.get(7)?;
+            let exif_str: String = row.get(8)?;
+            let updated_at: i64 = row.get(9)?;
+            Ok((
+                blob, c_edge, c_size, c_mtime, rating_val, width, height, date_taken, exif_str,
+                updated_at,
+            ))
+        })
+        .optional()
+        .ok()
+        .flatten();
+
+    if let Some((Some(blob), c_edge, c_size, c_mtime, r, w, h, dt, exif_str, updated_at)) = row_opt {
+        if !blob.is_empty()
+            && c_size as u64 == fsize
+            && c_mtime == mtime
+            && (variant == "small" || c_edge == max_edge)
+        {
+            let exif: ExifMetadata = serde_json::from_str(&exif_str).unwrap_or(ExifMetadata {
+                rating: r as u8,
+                ..Default::default()
+            });
+            let rec = CachedImageRecord {
+                file_name: file_name.to_string(),
+                file_size: fsize,
+                modified_at: mtime,
+                rating: r as u8,
+                width: w,
+                height: h,
+                date_taken: dt,
+                exif,
+                cache_max_edge: c_edge,
+                updated_at,
+            };
+            return Some((blob, rec));
+        }
+    }
+    None
+}
+
+/// Decodes already-read bytes in memory (no second SMB read), resizes small + view previews,
+/// and best-effort persists them into `image_cache.db`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_and_store_from_bytes(
+    dir_path: &Path,
+    directory_label: &str,
+    file_name: &str,
+    bytes: &[u8],
+    file_size: u64,
+    modified_at: i64,
+    exif: ExifMetadata,
+    max_edge: u32,
+    quality: u8,
+) -> Result<(CachedImageRecord, Vec<u8>, Vec<u8>), String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("Image decode failed: {e}"))?;
+    let (width, height) = (img.width(), img.height());
+    let thumb_small = encode_resized_jpeg(&img, SMALL_THUMB_MAX_EDGE, SMALL_THUMB_QUALITY)?;
+    let thumb_view = encode_resized_jpeg(&img, max_edge, quality)?;
+
+    let date_taken = exif.date_time_original.clone().unwrap_or_else(|| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(modified_at)
+            .map(|d| d.to_rfc3339())
+            .unwrap_or_default()
+    });
+    let updated_at = now_ms();
+
+    let rec = CachedImageRecord {
+        file_name: file_name.to_string(),
+        file_size,
+        modified_at,
+        rating: exif.rating,
+        width,
+        height,
+        date_taken,
+        exif,
+        cache_max_edge: max_edge,
+        updated_at,
+    };
+
+    let exif_json = serde_json::to_string(&rec.exif).unwrap_or_else(|_| "{}".into());
+
+    // Best-effort write into per-directory image_cache.db (if share is writable)
+    {
+        let lock = get_dir_lock(dir_path);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(conn) = open_db(dir_path, directory_label) {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO images (
+                   file_name, file_size, modified_at, rating, width, height,
+                   date_taken, exif_json, thumb_small, thumb_view, cache_max_edge, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    rec.file_name,
+                    rec.file_size as i64,
+                    rec.modified_at,
+                    rec.rating as i64,
+                    rec.width,
+                    rec.height,
+                    rec.date_taken,
+                    exif_json,
+                    &thumb_small,
+                    &thumb_view,
+                    max_edge,
+                    rec.updated_at
+                ],
+            );
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_synced_at', ?1)",
+                params![rec.updated_at.to_string()],
+            );
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('target_max_edge', ?1)",
+                params![max_edge.to_string()],
+            );
+        }
+    }
+
+    Ok((rec, thumb_small, thumb_view))
+}
+
 /// On-demand cached blob lookup & lazy generation returning BOTH image bytes and metadata.
 /// Decodes outside the DB lock so multiple thumbnails stream smoothly.
 pub fn get_cached_thumbnail_and_meta(
@@ -456,66 +632,9 @@ pub fn get_cached_thumbnail_and_meta(
     let meta = fs::metadata(&full_path).map_err(|e| format!("Stat failed: {e}"))?;
     let fsize = meta.len();
     let mtime = metadata_mtime_ms(&meta);
-    let col = if variant == "small" {
-        "thumb_small"
-    } else {
-        "thumb_view"
-    };
 
-    // Fast read-only DB lookup (no SMB write lock!)
-    if let Some(conn) = open_db_readonly_if_exists(dir_path) {
-        let sql = format!(
-            "SELECT {col}, cache_max_edge, file_size, modified_at, rating, width, height, date_taken, exif_json, updated_at
-             FROM images WHERE file_name = ?1"
-        );
-        let row_opt = conn
-            .query_row(&sql, params![file_name], |row| {
-                let blob: Option<Vec<u8>> = row.get(0)?;
-                let c_edge: u32 = row.get(1)?;
-                let c_size: i64 = row.get(2)?;
-                let c_mtime: i64 = row.get(3)?;
-                let rating_val: i64 = row.get(4)?;
-                let width: u32 = row.get(5)?;
-                let height: u32 = row.get(6)?;
-                let date_taken: String = row.get(7)?;
-                let exif_str: String = row.get(8)?;
-                let updated_at: i64 = row.get(9)?;
-                Ok((
-                    blob, c_edge, c_size, c_mtime, rating_val, width, height, date_taken, exif_str,
-                    updated_at,
-                ))
-            })
-            .optional()
-            .ok()
-            .flatten();
-
-        if let Some((Some(blob), c_edge, c_size, c_mtime, r, w, h, dt, exif_str, updated_at)) =
-            row_opt
-        {
-            if !blob.is_empty()
-                && c_size as u64 == fsize
-                && c_mtime == mtime
-                && (variant == "small" || c_edge == max_edge)
-            {
-                let exif: ExifMetadata = serde_json::from_str(&exif_str).unwrap_or(ExifMetadata {
-                    rating: r as u8,
-                    ..Default::default()
-                });
-                let rec = CachedImageRecord {
-                    file_name: file_name.to_string(),
-                    file_size: fsize,
-                    modified_at: mtime,
-                    rating: r as u8,
-                    width: w,
-                    height: h,
-                    date_taken: dt,
-                    exif,
-                    cache_max_edge: c_edge,
-                    updated_at,
-                };
-                return Ok((blob, rec));
-            }
-        }
+    if let Some(hit) = lookup_cached_thumbnail_and_meta(dir_path, file_name, fsize, mtime, variant, max_edge) {
+        return Ok(hit);
     }
 
     // Cache miss: decode & resize outside DB lock

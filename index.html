@@ -3,9 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>FolioLens — Picture Library Manager</title>
+    <title>PhotoDigest — Picture Library Manager</title>
     <meta name="description" content="High-speed open-source picture library manager with per-directory SQLite caching, Windows-compatible EXIF/XMP star ratings, and safe recycle bin recovery." />
-    <meta property="og:title" content="FolioLens — Picture Library Manager" />
+    <meta property="og:title" content="PhotoDigest — Picture Library Manager" />
     <meta property="og:description" content="High-speed open-source picture library manager with per-directory SQLite caching, Windows-compatible EXIF/XMP star ratings, and safe recycle bin recovery." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -15,7 +15,7 @@
     <script>
       (function() {
         try {
-          var pref = localStorage.getItem('foliolens-theme') || 'system';
+          var pref = localStorage.getItem('photodigest-theme') || 'system';
           var isDark = pref === 'dark' || (pref === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
           if (isDark) document.documentElement.classList.add('dark');
         } catch (e) {}

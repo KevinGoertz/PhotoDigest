@@ -45,49 +45,67 @@ export function isImageLoadCancelled(err: unknown): boolean {
   return err instanceof ImageLoadCancelledError || (err instanceof Error && err.name === 'ImageLoadCancelledError');
 }
 
+export type ImageLoadPriority = 'active' | 'preload' | 'grid';
+
 // Small in-memory data-URL cache for instant arrow navigation inside Tauri desktop builds
 const dataUrlCache = new Map<string, ImageWithMeta>();
 const MAX_CACHE_ENTRIES = 120;
 
-// Priority concurrency limiter so large folders fill in smoothly without saturating CPU/SMB
-const MAX_CONCURRENT_IMAGE_LOADS = 4;
-let activeImageLoads = 0;
+// Separate concurrency lanes so background grid thumbnails or preloads NEVER block the photo on screen
+const MAX_CONCURRENT_VIEWER_LOADS = 2;
+const MAX_CONCURRENT_BG_LOADS = 3;
+let activeViewerLoads = 0;
+let activeBgLoads = 0;
 interface QueuedLoad {
   run: () => void;
   cancel: () => void;
-  highPriority: boolean;
 }
-const imageLoadQueue: QueuedLoad[] = [];
+const viewerLoadQueue: QueuedLoad[] = [];
+const bgLoadQueue: QueuedLoad[] = [];
 const inFlightLoads = new Map<string, Promise<ImageWithMeta>>();
 
-function pumpImageQueue(): void {
-  while (activeImageLoads < MAX_CONCURRENT_IMAGE_LOADS && imageLoadQueue.length > 0) {
-    const next = imageLoadQueue.shift()!;
-    activeImageLoads++;
+function pumpQueues(): void {
+  while (activeViewerLoads < MAX_CONCURRENT_VIEWER_LOADS && viewerLoadQueue.length > 0) {
+    const next = viewerLoadQueue.shift()!;
+    activeViewerLoads++;
+    next.run();
+  }
+  while (activeBgLoads < MAX_CONCURRENT_BG_LOADS && bgLoadQueue.length > 0) {
+    const next = bgLoadQueue.shift()!;
+    activeBgLoads++;
     next.run();
   }
 }
 
-function enqueueImageLoad(highPriority: boolean, task: () => Promise<ImageWithMeta>): Promise<ImageWithMeta> {
+function enqueueImageLoad(
+  priority: ImageLoadPriority,
+  task: () => Promise<ImageWithMeta>
+): Promise<ImageWithMeta> {
+  const isViewer = priority === 'active';
   return new Promise((resolve, reject) => {
     const item: QueuedLoad = {
-      highPriority,
       run: () => {
         task()
           .then(resolve, reject)
           .finally(() => {
-            activeImageLoads--;
-            pumpImageQueue();
+            if (isViewer) {
+              activeViewerLoads--;
+            } else {
+              activeBgLoads--;
+            }
+            pumpQueues();
           });
       },
       cancel: () => reject(new ImageLoadCancelledError()),
     };
-    if (highPriority) {
-      imageLoadQueue.unshift(item);
+    if (isViewer) {
+      viewerLoadQueue.unshift(item);
+    } else if (priority === 'preload') {
+      bgLoadQueue.unshift(item);
     } else {
-      imageLoadQueue.push(item);
+      bgLoadQueue.push(item);
     }
-    pumpImageQueue();
+    pumpQueues();
   });
 }
 
@@ -105,9 +123,11 @@ function cacheImageEntry(key: string, value: ImageWithMeta): ImageWithMeta {
 
 export function clearImageDataCache(): void {
   dataUrlCache.clear();
-  while (imageLoadQueue.length > 0) {
-    const item = imageLoadQueue.shift()!;
-    item.cancel();
+  while (viewerLoadQueue.length > 0) {
+    viewerLoadQueue.shift()!.cancel();
+  }
+  while (bgLoadQueue.length > 0) {
+    bgLoadQueue.shift()!.cancel();
   }
   inFlightLoads.clear();
 }
@@ -195,7 +215,8 @@ export const api = {
     folder: string,
     fileName: string,
     variant: 'small' | 'view' | 'original',
-    cacheKey?: number
+    cacheKey?: number,
+    priority?: ImageLoadPriority
   ): Promise<ImageWithMeta> {
     if (!isTauriRuntime()) {
       return { src: api.getImageUrl(folder, fileName, variant, cacheKey) };
@@ -207,8 +228,8 @@ export const api = {
     const existing = inFlightLoads.get(key);
     if (existing) return existing;
 
-    const highPriority = variant === 'view' || variant === 'original';
-    const promise = enqueueImageLoad(highPriority, async () => {
+    const lane: ImageLoadPriority = priority ?? (variant === 'small' ? 'grid' : 'active');
+    const promise = enqueueImageLoad(lane, async () => {
       const payload = await tauriInvoke<{ dataUrl: string; meta: CachedImageRecord | null }>(
         'get_photo_thumb_and_meta',
         {
@@ -246,7 +267,7 @@ export const api = {
     const key = `bin|${recycleId}`;
     const hit = dataUrlCache.get(key);
     if (hit) return hit.src;
-    const entry = await enqueueImageLoad(false, async () => {
+    const entry = await enqueueImageLoad('grid', async () => {
       const url = await tauriInvoke<string>('get_recycle_bin_data_url', { recycleId });
       return cacheImageEntry(key, { src: url });
     });

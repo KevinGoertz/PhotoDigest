@@ -1,5 +1,5 @@
 [package]
-name = "foliolens"
+name = "photodigest"
 version = "0.1.0"
 description = "High-speed open-source picture library manager for Windows"
 license = "GPL-2.0-only"

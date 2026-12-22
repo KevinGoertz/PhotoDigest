@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ThemePreference } from '../types';
 
-const STORAGE_KEY = 'foliolens-theme';
+const STORAGE_KEY = 'photodigest-theme';
 
 function getSystemDark(): boolean {
   if (typeof window === 'undefined') return false;

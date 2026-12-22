@@ -9,6 +9,6 @@ coverage/
 image_cache.db
 .recycle_bin/
 sample-library/
-.foliolens-*.json
+.photodigest-*.json
 src-tauri/target/
 

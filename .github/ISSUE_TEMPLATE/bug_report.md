@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a bug or unexpected behavior in FolioLens
+about: Report a bug or unexpected behavior in PhotoDigest
 title: "[Bug] "
 labels: bug
 ---

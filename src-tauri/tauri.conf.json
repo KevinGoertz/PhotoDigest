@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "FolioLens",
+  "productName": "PhotoDigest",
   "version": "0.1.0",
-  "identifier": "org.foliolens.desktop",
+  "identifier": "org.photodigest.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:3000",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "FolioLens",
+        "title": "PhotoDigest",
         "width": 1600,
         "height": 960,
         "minWidth": 1024,

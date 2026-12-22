@@ -44,7 +44,7 @@ jobs:
       - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: FolioLens-Windows-Installers
+          name: PhotoDigest-Windows-Installers
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/msi/*.msi

@@ -688,24 +688,11 @@ fn read_app1_segments_streaming(file_path: &Path) -> Option<Vec<Vec<u8>>> {
     Some(app1_payloads)
 }
 
-pub fn read_exif_metadata(file_path: &Path) -> ExifMetadata {
-    let ext = file_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext != "jpg" && ext != "jpeg" {
-        return ExifMetadata::default();
-    }
-
-    let Some(app1_payloads) = read_app1_segments_streaming(file_path) else {
-        return ExifMetadata::default();
-    };
-
+fn build_metadata_from_app1(app1_payloads: &[&[u8]]) -> ExifMetadata {
     let mut meta = ExifMetadata::default();
     let mut xmp_rating: Option<u8> = None;
 
-    for payload in &app1_payloads {
+    for payload in app1_payloads {
         if payload.starts_with(EXIF_HEADER) {
             let parsed = parse_exif_payload(payload);
             meta = parsed;
@@ -724,6 +711,83 @@ pub fn read_exif_metadata(file_path: &Path) -> ExifMetadata {
     meta.rating_percent = rating_to_percent(rating);
     meta.xmp_rating = xmp_rating;
     meta
+}
+
+fn read_app1_slices_from_bytes(buf: &[u8]) -> Option<Vec<&[u8]>> {
+    if buf.len() < 4 || buf[0] != 0xff || buf[1] != 0xd8 {
+        return None;
+    }
+    let mut payloads = Vec::new();
+    let mut offset = 2usize;
+    let mut count = 0usize;
+
+    while offset + 3 < buf.len() && count < 64 {
+        count += 1;
+        if buf[offset] != 0xff {
+            break;
+        }
+        while offset < buf.len() && buf[offset] == 0xff {
+            offset += 1;
+        }
+        if offset >= buf.len() {
+            break;
+        }
+        let marker = buf[offset];
+        offset += 1;
+        if marker == 0xda || marker == 0xd9 {
+            break;
+        }
+        if marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            continue;
+        }
+        if offset + 2 > buf.len() {
+            break;
+        }
+        let len = u16::from_be_bytes([buf[offset], buf[offset + 1]]) as usize;
+        if len < 2 || offset + len > buf.len() {
+            break;
+        }
+        let payload = &buf[offset + 2..offset + len];
+        if marker == 0xe1 && payload.len() <= 1024 * 1024 {
+            payloads.push(payload);
+        }
+        offset += len;
+    }
+
+    Some(payloads)
+}
+
+pub fn read_exif_metadata_from_bytes(file_path: &Path, buf: &[u8]) -> ExifMetadata {
+    let ext = file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "jpg" && ext != "jpeg" {
+        return ExifMetadata::default();
+    }
+    let Some(slices) = read_app1_slices_from_bytes(buf) else {
+        return ExifMetadata::default();
+    };
+    build_metadata_from_app1(&slices)
+}
+
+pub fn read_exif_metadata(file_path: &Path) -> ExifMetadata {
+    let ext = file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "jpg" && ext != "jpeg" {
+        return ExifMetadata::default();
+    }
+
+    let Some(app1_payloads) = read_app1_segments_streaming(file_path) else {
+        return ExifMetadata::default();
+    };
+
+    let slices: Vec<&[u8]> = app1_payloads.iter().map(|v| v.as_slice()).collect();
+    build_metadata_from_app1(&slices)
 }
 
 pub fn write_exif_rating(file_path: &Path, rating: u8) -> Result<ExifMetadata, String> {

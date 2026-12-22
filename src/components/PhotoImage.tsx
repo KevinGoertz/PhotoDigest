@@ -84,7 +84,13 @@ export function PhotoImage({
         });
     } else {
       api
-        .resolveImageWithMeta(folder, fileName, variant, cacheKey)
+        .resolveImageWithMeta(
+          folder,
+          fileName,
+          variant,
+          cacheKey,
+          loading === 'eager' ? 'active' : 'grid'
+        )
         .then((res) => {
           if (cancelled) return;
           setAsyncSrc(res.src);
