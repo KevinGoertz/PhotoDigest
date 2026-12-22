@@ -1,0 +1,6 @@
+{
+  "name": "FolioLens",
+  "description": "High-speed open-source picture library manager with per-directory SQLite caching, Windows-compatible EXIF/XMP star ratings, and safe recycle bin recovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

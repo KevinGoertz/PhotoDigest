@@ -1,0 +1,13 @@
+FolioLens — Picture Library Manager
+SPDX-License-Identifier: GPL-2.0-only
+
+This project is licensed under the GNU General Public License, Version 2.0 (GPL-2.0-only).
+
+For the full, authoritative text of the GNU General Public License Version 2, please download it directly from the Free Software Foundation before publishing to GitHub:
+
+  https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+Quick command to populate this file locally:
+  curl -fsSL https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt -o LICENSE
+
+In summary, GPLv2 permits anyone to use, study, modify, and redistribute this software provided that redistributed copies and derivative works remain licensed under GPLv2 with source code made available.

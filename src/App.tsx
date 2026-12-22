@@ -1,0 +1,703 @@
+import {
+  Grid,
+  Maximize2,
+  Monitor,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Settings,
+  Sun,
+  Undo2,
+} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, formatFileSize } from './api';
+import { DirectoryTree } from './components/DirectoryTree';
+import { ImageViewer } from './components/ImageViewer';
+import { RecycleBinView } from './components/RecycleBinView';
+import { SettingsModal } from './components/SettingsModal';
+import { SnapshotGrid } from './components/SnapshotGrid';
+import { useTheme } from './hooks/useTheme';
+import {
+  AppConfig,
+  CachedImageRecord,
+  DirectoryNode,
+  DirectorySortOrder,
+  RatingFilter,
+  RecycleBinEntry,
+  ViewMode,
+} from './types';
+
+function collectAllPaths(node: DirectoryNode): string[] {
+  const paths = [node.path];
+  for (const child of node.children) {
+    paths.push(...collectAllPaths(child));
+  }
+  return paths;
+}
+
+function findFirstFolderWithPhotos(node: DirectoryNode): string | null {
+  if (node.photoCount > 0) return node.path;
+  for (const child of node.children) {
+    const found = findFirstFolderWithPhotos(child);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+export default function App() {
+  const { preference: themePreference, setPreference: setThemePreference } = useTheme();
+
+  const [config, setConfig] = useState<AppConfig>({
+    libraryPath: '',
+    viewMaxEdge: 1600,
+    thumbQuality: 88,
+    dirSortOrder: 'name-asc',
+    pythonRenameScriptPath: '',
+  });
+  const [treeRoot, setTreeRoot] = useState<DirectoryNode | null>(null);
+  const [recycleBinCount, setRecycleBinCount] = useState(0);
+  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set(['']));
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const [selectedFolder, setSelectedFolder] = useState<string>('');
+  const [isRecycleBinSelected, setIsRecycleBinSelected] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewMode>('grid');
+  const [ratingFilter, setRatingFilter] = useState<RatingFilter>('all');
+
+  const [photos, setPhotos] = useState<CachedImageRecord[]>([]);
+  const [totalInFolder, setTotalInFolder] = useState(0);
+  const [dbSizeBytes, setDbSizeBytes] = useState(0);
+  const [cacheVersion, setCacheVersion] = useState(1);
+  const [loadingPhotos, setLoadingPhotos] = useState(true);
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [showExif, setShowExif] = useState(true);
+
+  const [recycleItems, setRecycleItems] = useState<RecycleBinEntry[]>([]);
+  const [loadingRecycle, setLoadingRecycle] = useState(false);
+  const [undoCount, setUndoCount] = useState(0);
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const initializedRef = useRef(false);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+    }, 2100);
+  }, []);
+
+  const refreshTree = useCallback(async (sort?: DirectorySortOrder) => {
+    const res = await api.getTree(sort);
+    setTreeRoot(res.root);
+    setRecycleBinCount(res.recycleBinCount);
+    return res.root;
+  }, []);
+
+  const refreshUndoCount = useCallback(async () => {
+    try {
+      const h = await api.getUndoHistory();
+      setUndoCount(h.count);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const loadFolder = useCallback(
+    async (folder: string, filter: RatingFilter, focusFileName?: string) => {
+      setLoadingPhotos(true);
+      try {
+        const res = await api.getFolderPhotos(folder, filter);
+        setPhotos(res.photos);
+        setTotalInFolder(res.totalInFolder);
+        setDbSizeBytes(res.dbSizeBytes);
+        if (focusFileName) {
+          const idx = res.photos.findIndex((p) => p.fileName === focusFileName);
+          setSelectedIndex(idx >= 0 ? idx : 0);
+        } else {
+          setSelectedIndex((prev) => (res.photos.length === 0 ? 0 : Math.min(prev, res.photos.length - 1)));
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to load folder');
+      } finally {
+        setLoadingPhotos(false);
+      }
+    },
+    [showToast]
+  );
+
+  const loadRecycleBin = useCallback(async () => {
+    setLoadingRecycle(true);
+    try {
+      const res = await api.getRecycleBin();
+      setRecycleItems(res.items);
+      setRecycleBinCount(res.items.length);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to load Recycle Bin');
+    } finally {
+      setLoadingRecycle(false);
+    }
+  }, [showToast]);
+
+  // Initial load
+  useEffect(() => {
+    if (initializedRef.current) return;
+    initializedRef.current = true;
+
+    (async () => {
+      try {
+        const cfg = await api.getConfig();
+        setConfig(cfg);
+        const root = await refreshTree(cfg.dirSortOrder);
+        setExpandedPaths(new Set(collectAllPaths(root)));
+        const firstFolder = findFirstFolderWithPhotos(root) ?? '';
+        setSelectedFolder(firstFolder);
+        await Promise.all([loadFolder(firstFolder, 'all'), refreshUndoCount()]);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to initialize library');
+        setLoadingPhotos(false);
+      }
+    })();
+  }, [refreshTree, loadFolder, refreshUndoCount, showToast]);
+
+  const handleSelectFolder = useCallback(
+    (folderPath: string) => {
+      setIsRecycleBinSelected(false);
+      setSelectedFolder(folderPath);
+      setSelectedIndex(0);
+      loadFolder(folderPath, ratingFilter);
+    },
+    [loadFolder, ratingFilter]
+  );
+
+  const handleSelectRecycleBin = useCallback(() => {
+    setIsRecycleBinSelected(true);
+    loadRecycleBin();
+  }, [loadRecycleBin]);
+
+  const handleToggleExpand = useCallback((folderPath: string) => {
+    setExpandedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderPath)) next.delete(folderPath);
+      else next.add(folderPath);
+      return next;
+    });
+  }, []);
+
+  const handleSortOrderChange = useCallback(
+    async (sort: DirectorySortOrder) => {
+      const nextCfg = { ...config, dirSortOrder: sort };
+      setConfig(nextCfg);
+      try {
+        await api.saveConfig(nextCfg);
+        await refreshTree(sort);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not save sort order');
+      }
+    },
+    [config, refreshTree, showToast]
+  );
+
+  const handleFilterChange = useCallback(
+    (nextFilter: RatingFilter) => {
+      setRatingFilter(nextFilter);
+      setSelectedIndex(0);
+      if (!isRecycleBinSelected) {
+        loadFolder(selectedFolder, nextFilter);
+      }
+    },
+    [isRecycleBinSelected, selectedFolder, loadFolder]
+  );
+
+  const handleRatePhoto = useCallback(
+    async (index: number, rating: number, advanceInViewer: boolean) => {
+      const target = photos[index];
+      if (!target) return;
+
+      // Optimistic local state update so rapid keyboard triage stays instantaneous
+      setPhotos((prev) =>
+        prev.map((p, i) =>
+          i === index
+            ? {
+                ...p,
+                rating,
+                exif: { ...p.exif, rating, exifRating: rating, xmpRating: rating },
+              }
+            : p
+        )
+      );
+
+      if (advanceInViewer && viewMode === 'viewer' && index < photos.length - 1) {
+        setSelectedIndex(index + 1);
+      }
+
+      try {
+        const res = await api.ratePhoto(selectedFolder, target.fileName, rating);
+        setPhotos((prev) =>
+          prev.map((p) =>
+            p.fileName === target.fileName ? { ...p, rating: res.exif.rating, exif: res.exif } : p
+          )
+        );
+        setUndoCount((c) => c + 1);
+        showToast(
+          rating === 0
+            ? `Cleared rating on ${target.fileName}`
+            : `Rated ${target.fileName} · ${rating} star${rating === 1 ? '' : 's'} (EXIF & XMP)`
+        );
+        if (ratingFilter !== 'all') {
+          await loadFolder(selectedFolder, ratingFilter);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to write rating');
+        await loadFolder(selectedFolder, ratingFilter, target.fileName);
+      }
+    },
+    [photos, selectedFolder, viewMode, ratingFilter, loadFolder, showToast]
+  );
+
+  const handleDeleteCurrent = useCallback(async () => {
+    const target = photos[selectedIndex];
+    if (!target || isRecycleBinSelected) return;
+
+    const removedIndex = selectedIndex;
+    const nextPhotos = photos.filter((_, i) => i !== removedIndex);
+    setPhotos(nextPhotos);
+    setTotalInFolder((t) => Math.max(0, t - 1));
+    setSelectedIndex(nextPhotos.length === 0 ? 0 : Math.min(removedIndex, nextPhotos.length - 1));
+
+    try {
+      await api.deletePhoto(selectedFolder, target.fileName);
+      setUndoCount((c) => c + 1);
+      setRecycleBinCount((c) => c + 1);
+      showToast(`Moved ${target.fileName} to .recycle_bin — press Backspace to undo`);
+      await refreshTree(config.dirSortOrder);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete photo');
+      await loadFolder(selectedFolder, ratingFilter, target.fileName);
+    }
+  }, [photos, selectedIndex, isRecycleBinSelected, selectedFolder, config.dirSortOrder, ratingFilter, refreshTree, loadFolder, showToast]);
+
+  const handleUndo = useCallback(async () => {
+    try {
+      const res = await api.undo();
+      if (res.empty) {
+        setUndoCount(0);
+        showToast('Nothing to undo');
+        return;
+      }
+      setUndoCount(res.remainingUndo ?? 0);
+      const targetFolder = res.folder ?? selectedFolder;
+      setIsRecycleBinSelected(false);
+      setSelectedFolder(targetFolder);
+      setRatingFilter('all');
+      await refreshTree(config.dirSortOrder);
+      await loadFolder(targetFolder, 'all', res.fileName);
+
+      if (res.action?.type === 'delete') {
+        showToast(`Restored ${res.fileName} from .recycle_bin`);
+      } else {
+        showToast(
+          `Reverted ${res.fileName} to ${res.restoredRating === 0 ? 'unrated' : `${res.restoredRating}★`}`
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Undo failed');
+    }
+  }, [selectedFolder, config.dirSortOrder, refreshTree, loadFolder, showToast]);
+
+  const handleSaveConfig = useCallback(
+    async (next: AppConfig) => {
+      const saved = await api.saveConfig(next);
+      setConfig(saved);
+      const root = await refreshTree(saved.dirSortOrder);
+      setExpandedPaths(new Set(collectAllPaths(root)));
+      setCacheVersion((v) => v + 1);
+      if (!isRecycleBinSelected) {
+        await loadFolder(selectedFolder, ratingFilter);
+      }
+      showToast('Settings saved');
+    },
+    [refreshTree, loadFolder, isRecycleBinSelected, selectedFolder, ratingFilter, showToast]
+  );
+
+  // Global keyboard shortcuts for ultra-fast photo triage
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (settingsOpen) {
+        if (e.key === 'Escape') setSettingsOpen(false);
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (isRecycleBinSelected) return;
+
+      if (e.key >= '1' && e.key <= '5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (photos[selectedIndex]) {
+          e.preventDefault();
+          handleRatePhoto(selectedIndex, Number(e.key), true);
+        }
+        return;
+      }
+
+      if (e.key === '0' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (photos[selectedIndex]) {
+          e.preventDefault();
+          handleRatePhoto(selectedIndex, 0, false);
+        }
+        return;
+      }
+
+      if (e.key === 'Delete') {
+        if (photos[selectedIndex]) {
+          e.preventDefault();
+          handleDeleteCurrent();
+        }
+        return;
+      }
+
+      if (e.key === 'Backspace') {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setSelectedIndex((prev) => Math.min(Math.max(0, photos.length - 1), prev + 1));
+        return;
+      }
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setSelectedIndex((prev) => Math.max(0, prev - 1));
+        return;
+      }
+
+      if (e.key === 'Enter' && viewMode === 'grid' && photos[selectedIndex]) {
+        e.preventDefault();
+        setViewMode('viewer');
+        return;
+      }
+
+      if (e.key === 'Escape' && viewMode === 'viewer') {
+        e.preventDefault();
+        setViewMode('grid');
+        return;
+      }
+
+      if ((e.key === 'v' || e.key === 'V') && !e.ctrlKey && !e.metaKey && photos.length > 0) {
+        e.preventDefault();
+        setViewMode('viewer');
+        return;
+      }
+
+      if ((e.key === 'g' || e.key === 'G') && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        setViewMode('grid');
+        return;
+      }
+
+      if ((e.key === 'i' || e.key === 'I') && viewMode === 'viewer' && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        setShowExif((prev) => !prev);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    settingsOpen,
+    isRecycleBinSelected,
+    photos,
+    selectedIndex,
+    viewMode,
+    handleRatePhoto,
+    handleDeleteCurrent,
+    handleUndo,
+  ]);
+
+  const cycleTheme = () => {
+    const order = ['system', 'light', 'dark'] as const;
+    const next = order[(order.indexOf(themePreference) + 1) % order.length];
+    setThemePreference(next);
+    showToast(`Theme: ${next.charAt(0).toUpperCase() + next.slice(1)}`);
+  };
+
+  const ThemeIcon = themePreference === 'dark' ? Moon : themePreference === 'light' ? Sun : Monitor;
+  const folderBreadcrumbs = isRecycleBinSelected
+    ? 'Recycle Bin'
+    : selectedFolder
+    ? selectedFolder.split('/').join(' / ')
+    : 'Library Root';
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Clean 3-zone Top Bar */}
+      <header className="h-12 px-4 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-8 shrink-0">
+        <div className="flex items-center gap-3 min-w-0 shrink-0">
+          <span className="font-display font-bold text-[15px] tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0">
+            FolioLens
+          </span>
+        </div>
+
+        <div className="hidden md:flex items-center gap-2 min-w-0 flex-1 justify-center text-xs text-[var(--text-muted)]">
+          <span className="font-mono truncate max-w-md" title={folderBreadcrumbs}>
+            {folderBreadcrumbs}
+          </span>
+          {!isRecycleBinSelected && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
+                {photos.length} photo{photos.length === 1 ? '' : 's'}
+              </span>
+              {dbSizeBytes > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums whitespace-nowrap shrink-0" title="Per-directory SQLite cache size">
+                    cache {formatFileSize(dbSizeBytes)}
+                  </span>
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors whitespace-nowrap shrink-0"
+          >
+            <Settings className="w-3.5 h-3.5" />
+            Settings
+          </button>
+        </div>
+      </header>
+
+      {/* Main Split Workspace */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {sidebarOpen && (
+          <DirectoryTree
+            root={treeRoot}
+            selectedFolder={selectedFolder}
+            isRecycleBinSelected={isRecycleBinSelected}
+            recycleBinCount={recycleBinCount}
+            expandedPaths={expandedPaths}
+            sortOrder={config.dirSortOrder}
+            onToggleExpand={handleToggleExpand}
+            onSelectFolder={handleSelectFolder}
+            onSelectRecycleBin={handleSelectRecycleBin}
+            onSortOrderChange={handleSortOrderChange}
+          />
+        )}
+
+        <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+          {/* Workspace Toolbar */}
+          <div className="h-11 px-4 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-3 shrink-0 overflow-x-auto">
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSidebarOpen((s) => !s)}
+                title={sidebarOpen ? 'Hide folder tree' : 'Show folder tree'}
+                className="p-1.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors shrink-0"
+              >
+                {sidebarOpen ? <PanelLeftClose className="w-4 h-4" /> : <PanelLeftOpen className="w-4 h-4" />}
+              </button>
+
+              {!isRecycleBinSelected && (
+                <>
+                  <div className="w-px h-4 bg-[var(--border-hairline)] mx-1" aria-hidden="true" />
+                  <div className="inline-flex items-center p-0.5 rounded-md bg-[var(--bg-subtle)] border border-[var(--border-hairline)]">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('grid')}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                        viewMode === 'grid'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Grid className="w-3.5 h-3.5" />
+                      Grid
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('viewer')}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                        viewMode === 'viewer'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Maximize2 className="w-3.5 h-3.5" />
+                      Viewer
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {!isRecycleBinSelected && (
+              <div className="flex items-center gap-1 shrink-0" role="group" aria-label="Filter by star rating">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'unrated', label: 'Unrated' },
+                    { id: '1', label: '1★' },
+                    { id: '2', label: '2★' },
+                    { id: '3', label: '3★' },
+                    { id: '4', label: '4★' },
+                    { id: '5', label: '5★' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleFilterChange(item.id)}
+                    className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                      ratingFilter === item.id
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 shrink-0">
+              {undoCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleUndo}
+                  title="Undo last rating or delete (Backspace)"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  Undo
+                  <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">({undoCount})</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={cycleTheme}
+                title={`Theme: ${themePreference} (click to cycle System / Light / Dark)`}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-md transition-colors whitespace-nowrap shrink-0 capitalize"
+              >
+                <ThemeIcon className="w-3.5 h-3.5" />
+                {themePreference}
+              </button>
+            </div>
+          </div>
+
+          {/* Primary Viewport */}
+          {isRecycleBinSelected ? (
+            <RecycleBinView
+              items={recycleItems}
+              loading={loadingRecycle}
+              onRestore={async (recycleId) => {
+                try {
+                  const restored = await api.restoreRecycleBinItem(recycleId);
+                  await Promise.all([loadRecycleBin(), refreshTree(config.dirSortOrder), refreshUndoCount()]);
+                  showToast(`Restored ${restored.fileName} to ${restored.folder || 'Library Root'}`);
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Restore failed');
+                }
+              }}
+              onDeletePermanently={async (recycleId) => {
+                try {
+                  await api.deleteRecycleBinItemPermanently(recycleId);
+                  await Promise.all([loadRecycleBin(), refreshTree(config.dirSortOrder)]);
+                  showToast('Permanently removed file from Recycle Bin');
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Delete failed');
+                }
+              }}
+              onEmptyBin={async () => {
+                try {
+                  const res = await api.emptyRecycleBin();
+                  await Promise.all([loadRecycleBin(), refreshTree(config.dirSortOrder), refreshUndoCount()]);
+                  showToast(`Emptied Recycle Bin (${res.deletedCount} removed)`);
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Failed to empty Recycle Bin');
+                }
+              }}
+            />
+          ) : viewMode === 'viewer' ? (
+            <ImageViewer
+              folder={selectedFolder}
+              photos={photos}
+              currentIndex={selectedIndex}
+              cacheVersion={cacheVersion}
+              showExif={showExif}
+              canUndo={undoCount > 0}
+              viewMaxEdge={config.viewMaxEdge}
+              onToggleExif={() => setShowExif((s) => !s)}
+              onPrev={() => setSelectedIndex((prev) => Math.max(0, prev - 1))}
+              onNext={() => setSelectedIndex((prev) => Math.min(Math.max(0, photos.length - 1), prev + 1))}
+              onRate={(r) => handleRatePhoto(selectedIndex, r, true)}
+              onDelete={handleDeleteCurrent}
+              onUndo={handleUndo}
+              onBackToGrid={() => setViewMode('grid')}
+            />
+          ) : (
+            <div className="flex-1 overflow-y-auto flex flex-col">
+              <SnapshotGrid
+                folder={selectedFolder}
+                photos={photos}
+                selectedIndex={selectedIndex}
+                loading={loadingPhotos}
+                ratingFilter={ratingFilter}
+                totalInFolder={totalInFolder}
+                cacheVersion={cacheVersion}
+                onSelectIndex={setSelectedIndex}
+                onOpenViewer={(idx) => {
+                  setSelectedIndex(idx);
+                  setViewMode('viewer');
+                }}
+                onRatePhoto={(idx, r) => handleRatePhoto(idx, r, false)}
+                onClearFilter={() => handleFilterChange('all')}
+              />
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Subtle Action Toast */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="animate-toast fixed bottom-16 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-md bg-neutral-900 dark:bg-neutral-100 text-neutral-100 dark:text-neutral-900 text-xs font-medium shadow-lg whitespace-nowrap pointer-events-none"
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Settings Modal */}
+      <SettingsModal
+        open={settingsOpen}
+        config={config}
+        currentFolder={selectedFolder}
+        themePreference={themePreference}
+        onClose={() => setSettingsOpen(false)}
+        onSaveConfig={handleSaveConfig}
+        onThemeChange={setThemePreference}
+        onCacheRebuilt={() => {
+          setCacheVersion((v) => v + 1);
+          if (!isRecycleBinSelected) {
+            loadFolder(selectedFolder, ratingFilter);
+          }
+          refreshTree(config.dirSortOrder);
+          showToast('Disk cache rebuilt');
+        }}
+      />
+    </div>
+  );
+}

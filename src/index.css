@@ -1,0 +1,115 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-canvas: #F8F9FA;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F1F3F5;
+  --bg-stage: #1A1C20;
+  --border-hairline: #E2E5E9;
+  --border-strong: #CBD1D9;
+  --text-primary: #14171A;
+  --text-secondary: #525A65;
+  --text-muted: #6C7582;
+  --accent: #2563EB;
+  --accent-hover: #1D4ED8;
+  --accent-soft: #EFF6FF;
+  --star-active: #D97706;
+  --star-inactive: #CBD1D9;
+  --danger: #DC2626;
+  --danger-hover: #B91C1C;
+  --danger-soft: #FEF2F2;
+  --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+.dark {
+  --bg-canvas: #121316;
+  --bg-surface: #1A1C20;
+  --bg-subtle: #22252B;
+  --bg-stage: #0B0C0E;
+  --border-hairline: #2B2F36;
+  --border-strong: #3B404A;
+  --text-primary: #F0F2F5;
+  --text-secondary: #A6AEBB;
+  --text-muted: #7F8896;
+  --accent: #60A5FA;
+  --accent-hover: #93C5FD;
+  --accent-soft: #17253B;
+  --star-active: #F2B705;
+  --star-inactive: #454B57;
+  --danger: #F87171;
+  --danger-hover: #EF4444;
+  --danger-soft: #2D181A;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-body);
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle precision scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(108, 117, 130, 0.3);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(108, 117, 130, 0.5);
+}
+
+@keyframes toastFadeIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 6px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+.animate-toast {
+  animation: toastFadeIn 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-toast {
+    animation: none;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+  }
+}
