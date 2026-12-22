@@ -7,18 +7,21 @@
 use crate::cache::{
     encode_and_store_from_bytes, encode_resized_jpeg, file_mtime_ms, get_cached_thumbnail_and_meta,
     get_directory_cache_stats, list_folder_fast, list_image_files_on_disk,
-    lookup_cached_thumbnail_and_meta, remove_cache_entry, sync_directory_cache,
-    try_claim_cache_job, update_cache_rating, CachedImageRecord, DirectoryCacheStats,
-    CACHE_DB_FILENAME,
+    lookup_cached_blob_fast, lookup_cached_thumbnail_and_meta, remove_cache_entry,
+    sync_directory_cache, try_claim_cache_job, update_cache_rating, CachedImageRecord,
+    DirectoryCacheStats, CACHE_DB_FILENAME,
 };
 use crate::exif::{read_exif_metadata, read_exif_metadata_from_bytes, write_exif_rating, ExifMetadata};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::http::{Response, StatusCode};
 use tauri_plugin_dialog::DialogExt;
 
 const RECYCLE_BIN_DIR: &str = ".recycle_bin";
@@ -206,27 +209,52 @@ fn default_library_dir() -> PathBuf {
     fallback
 }
 
+fn config_cache() -> &'static RwLock<Option<AppConfig>> {
+    static CACHE: OnceLock<RwLock<Option<AppConfig>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
 fn load_config_inner() -> AppConfig {
-    let cfg_path = config_file_path();
-    if let Ok(text) = fs::read_to_string(&cfg_path) {
-        if let Ok(parsed) = serde_json::from_str::<AppConfig>(&text) {
-            if Path::new(&parsed.library_path).is_dir() {
-                return parsed;
-            }
+    if let Ok(guard) = config_cache().read() {
+        if let Some(ref cfg) = *guard {
+            return cfg.clone();
         }
     }
-    let default_cfg = AppConfig {
-        library_path: default_library_dir().to_string_lossy().to_string(),
-        view_max_edge: 1600,
-        thumb_quality: 88,
-        dir_sort_order: "name-asc".into(),
-        python_rename_script_path: String::new(),
+
+    let cfg_path = config_file_path();
+    let loaded = if let Ok(text) = fs::read_to_string(&cfg_path) {
+        if let Ok(parsed) = serde_json::from_str::<AppConfig>(&text) {
+            if Path::new(&parsed.library_path).is_dir() {
+                Some(parsed)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
-    let _ = ensure_recycle_bin(Path::new(&default_cfg.library_path));
-    if let Ok(json) = serde_json::to_string_pretty(&default_cfg) {
-        let _ = fs::write(&cfg_path, json);
+
+    let cfg = loaded.unwrap_or_else(|| {
+        let default_cfg = AppConfig {
+            library_path: default_library_dir().to_string_lossy().to_string(),
+            view_max_edge: 1600,
+            thumb_quality: 88,
+            dir_sort_order: "name-asc".into(),
+            python_rename_script_path: String::new(),
+        };
+        let _ = ensure_recycle_bin(Path::new(&default_cfg.library_path));
+        if let Ok(json) = serde_json::to_string_pretty(&default_cfg) {
+            let _ = fs::write(&cfg_path, json);
+        }
+        default_cfg
+    });
+
+    if let Ok(mut guard) = config_cache().write() {
+        *guard = Some(cfg.clone());
     }
-    default_cfg
+    cfg
 }
 
 fn ensure_recycle_bin(library_root: &Path) -> Result<PathBuf, String> {
@@ -427,6 +455,9 @@ pub async fn save_config(config: AppConfig) -> Result<AppConfig, String> {
         let json = serde_json::to_string_pretty(&sanitized)
             .map_err(|e| format!("Failed serializing config: {e}"))?;
         fs::write(config_file_path(), json).map_err(|e| format!("Failed saving config: {e}"))?;
+        if let Ok(mut guard) = config_cache().write() {
+            *guard = Some(sanitized.clone());
+        }
         Ok(sanitized)
     })
     .await
@@ -597,6 +628,297 @@ fn image_mime_for_path(path: &Path) -> &'static str {
         "webp" => "image/webp",
         _ => "image/jpeg",
     }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_query_params(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k), percent_decode(v));
+        } else {
+            map.insert(percent_decode(pair), String::new());
+        }
+    }
+    map
+}
+
+fn binary_response(status: StatusCode, content_type: &str, cache_control: &str, body: Vec<u8>) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", content_type)
+        .header("Cache-Control", cache_control)
+        .header("Access-Control-Allow-Origin", "*")
+        .body(body)
+        .unwrap_or_else(|_| {
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Vec::new())
+                .unwrap()
+        })
+}
+
+fn text_error_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
+    binary_response(
+        status,
+        "text/plain; charset=utf-8",
+        "no-store",
+        msg.as_bytes().to_vec(),
+    )
+}
+
+/// Zero-base64 binary protocol handler for `http://pdimg.localhost/...`.
+/// Hot cached path: cached AppConfig -> pooled read-only SQLite connection ->
+/// `prepare_cached` BLOB-only query -> raw JPEG bytes straight into WebView2.
+pub fn handle_pdimg_request(path: &str, query: &str) -> Response<Vec<u8>> {
+    let params = parse_query_params(query);
+    let cfg = load_config_inner();
+    let lib_root = Path::new(&cfg.library_path);
+
+    if path == "/bin" {
+        let Some(recycle_id) = params.get("id") else {
+            return text_error_response(StatusCode::BAD_REQUEST, "Missing recycle bin id");
+        };
+        let bin = lib_root.join(RECYCLE_BIN_DIR);
+        let Some(entry) = load_manifest(lib_root)
+            .into_iter()
+            .find(|e| &e.recycle_id == recycle_id)
+        else {
+            return text_error_response(StatusCode::NOT_FOUND, "Recycle bin entry not found");
+        };
+        let full = bin.join(&entry.stored_file_name);
+        match image::open(&full).and_then(|img| {
+            encode_resized_jpeg(&img, 360, 78).map_err(|_| {
+                image::ImageError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "JPEG encode failed",
+                ))
+            })
+        }) {
+            Ok(bytes) => binary_response(
+                StatusCode::OK,
+                "image/jpeg",
+                "public, max-age=3600",
+                bytes,
+            ),
+            Err(e) => text_error_response(StatusCode::NOT_FOUND, &format!("Preview failed: {e}")),
+        }
+    } else if path == "/photo" {
+        let folder = params.get("folder").map(String::as_str).unwrap_or("");
+        let Some(file_name) = params.get("file") else {
+            return text_error_response(StatusCode::BAD_REQUEST, "Missing file");
+        };
+        let variant = params.get("variant").map(String::as_str).unwrap_or("view");
+        let expected_size = params.get("s").and_then(|s| s.parse::<u64>().ok());
+        let expected_mtime = params.get("m").and_then(|m| m.parse::<i64>().ok());
+
+        let Ok((abs_dir, abs_file, rel)) = resolve_safe_file(lib_root, folder, file_name) else {
+            return text_error_response(StatusCode::BAD_REQUEST, "Invalid path");
+        };
+
+        // 1. Original image requested directly
+        if variant == "original" {
+            return match fs::read(&abs_file) {
+                Ok(bytes) => binary_response(
+                    StatusCode::OK,
+                    image_mime_for_path(&abs_file),
+                    "public, max-age=300",
+                    bytes,
+                ),
+                Err(e) => text_error_response(StatusCode::NOT_FOUND, &format!("Read failed: {e}")),
+            };
+        }
+
+        // 2. FAST PATH: serve cached BLOB directly from pooled read-only SQLite connection
+        //    with ZERO base64 encoding, ZERO JSON serialization, and ZERO per-file SMB stat()!
+        let norm_variant = if variant == "small" { "small" } else { "view" };
+        if let Some(blob) = lookup_cached_blob_fast(
+            &abs_dir,
+            file_name,
+            norm_variant,
+            cfg.view_max_edge,
+            expected_size,
+            expected_mtime,
+        ) {
+            return binary_response(
+                StatusCode::OK,
+                "image/jpeg",
+                "public, max-age=31536000, immutable",
+                blob,
+            );
+        }
+
+        let label = if rel.is_empty() { "/" } else { &rel };
+
+        // 3. Cache miss for Viewer (`view`): return raw image bytes immediately and transcode
+        //    small+view previews to `image_cache.db` in the background from the same bytes.
+        if norm_variant == "view" {
+            let fs_meta = match fs::metadata(&abs_file) {
+                Ok(m) => m,
+                Err(e) => {
+                    return text_error_response(StatusCode::NOT_FOUND, &format!("File not found: {e}"))
+                }
+            };
+            let fsize = fs_meta.len();
+            let mtime = fs_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let bytes = match fs::read(&abs_file) {
+                Ok(b) => b,
+                Err(e) => {
+                    return text_error_response(StatusCode::NOT_FOUND, &format!("Read failed: {e}"))
+                }
+            };
+            let mime = image_mime_for_path(&abs_file);
+            let resp_bytes = bytes.clone();
+
+            if let Some(guard) = try_claim_cache_job(&abs_file) {
+                let bg_dir = abs_dir;
+                let bg_label = label.to_string();
+                let bg_file = file_name.clone();
+                let bg_path = abs_file;
+                let bg_max_edge = cfg.view_max_edge;
+                let bg_quality = cfg.thumb_quality;
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _guard = guard;
+                    let exif = read_exif_metadata_from_bytes(&bg_path, &bytes);
+                    let _ = encode_and_store_from_bytes(
+                        &bg_dir,
+                        &bg_label,
+                        &bg_file,
+                        &bytes,
+                        fsize,
+                        mtime,
+                        exif,
+                        bg_max_edge,
+                        bg_quality,
+                    );
+                });
+            }
+
+            return binary_response(
+                StatusCode::OK,
+                mime,
+                "public, max-age=300",
+                resp_bytes,
+            );
+        }
+
+        // 4. Cache miss for Grid thumbnail (`small`): generate & store tiny 360px JPEG
+        match get_cached_thumbnail_and_meta(
+            &abs_dir,
+            label,
+            file_name,
+            "small",
+            cfg.view_max_edge,
+            cfg.thumb_quality,
+        ) {
+            Ok((blob, _)) => binary_response(
+                StatusCode::OK,
+                "image/jpeg",
+                "public, max-age=31536000, immutable",
+                blob,
+            ),
+            Err(e) => text_error_response(StatusCode::NOT_FOUND, &e),
+        }
+    } else {
+        text_error_response(StatusCode::NOT_FOUND, "Unknown pdimg route")
+    }
+}
+
+/// Lightweight metadata-only command for uncached photos (streams only JPEG APP1 headers).
+#[tauri::command]
+pub async fn get_photo_meta(
+    folder: String,
+    file_name: String,
+) -> Result<CachedImageRecord, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let (abs_dir, abs_file, _) =
+            resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
+        let fs_meta = fs::metadata(&abs_file).map_err(|e| format!("Stat failed: {e}"))?;
+        let fsize = fs_meta.len();
+        let mtime = fs_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        if let Some((_, rec)) = lookup_cached_thumbnail_and_meta(
+            &abs_dir,
+            &file_name,
+            fsize,
+            mtime,
+            "view",
+            cfg.view_max_edge,
+        ) {
+            return Ok(rec);
+        }
+
+        let exif = read_exif_metadata(&abs_file);
+        let date_taken = exif.date_time_original.clone().unwrap_or_else(|| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(mtime)
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_default()
+        });
+        Ok(CachedImageRecord {
+            file_name,
+            file_size: fsize,
+            modified_at: mtime,
+            rating: exif.rating,
+            width: 0,
+            height: 0,
+            date_taken,
+            exif,
+            cache_max_edge: cfg.view_max_edge,
+            updated_at: 0,
+        })
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
 }
 
 #[tauri::command]

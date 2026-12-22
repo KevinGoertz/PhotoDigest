@@ -140,6 +140,8 @@ export function SnapshotGrid({
                 fileName={photo.fileName}
                 variant="small"
                 cacheKey={cacheVersion + photo.modifiedAt}
+                fileSize={photo.fileSize}
+                modifiedAt={photo.modifiedAt}
                 alt={photo.fileName}
                 loading="lazy"
                 onMetaLoaded={

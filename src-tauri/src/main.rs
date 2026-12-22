@@ -10,6 +10,14 @@ mod exif;
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol("pdimg", |_ctx, request, responder| {
+            let path = request.uri().path().to_string();
+            let query = request.uri().query().unwrap_or("").to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                let response = commands::handle_pdimg_request(&path, &query);
+                responder.respond(response);
+            });
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
             commands::save_config,
@@ -17,6 +25,7 @@ fn main() {
             commands::list_tree,
             commands::list_folder_children,
             commands::list_folder_photos,
+            commands::get_photo_meta,
             commands::get_photo_data_url,
             commands::get_photo_thumb_and_meta,
             commands::rate_photo,

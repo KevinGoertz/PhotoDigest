@@ -47,9 +47,12 @@ export function isImageLoadCancelled(err: unknown): boolean {
 
 export type ImageLoadPriority = 'active' | 'preload' | 'grid';
 
-// Small in-memory data-URL cache for instant arrow navigation inside Tauri desktop builds
+// In-memory cache for instant arrow navigation inside Tauri desktop builds.
+// Bounded by both entry count and approximate string size so uncached 15MB JPEGs don't bloat RAM.
 const dataUrlCache = new Map<string, ImageWithMeta>();
-const MAX_CACHE_ENTRIES = 120;
+const MAX_CACHE_ENTRIES = 64;
+const MAX_CACHE_CHARS = 180_000_000;
+let cacheTotalChars = 0;
 
 // Separate concurrency lanes so background grid thumbnails or preloads NEVER block the photo on screen
 const MAX_CONCURRENT_VIEWER_LOADS = 2;
@@ -110,19 +113,54 @@ function enqueueImageLoad(
 }
 
 function cacheImageEntry(key: string, value: ImageWithMeta): ImageWithMeta {
-  if (dataUrlCache.has(key)) {
+  const prev = dataUrlCache.get(key);
+  if (prev) {
+    cacheTotalChars -= prev.src.length;
     dataUrlCache.delete(key);
   }
   dataUrlCache.set(key, value);
-  if (dataUrlCache.size > MAX_CACHE_ENTRIES) {
-    const oldest = dataUrlCache.keys().next().value;
-    if (oldest !== undefined) dataUrlCache.delete(oldest);
+  cacheTotalChars += value.src.length;
+  while (dataUrlCache.size > MAX_CACHE_ENTRIES || (dataUrlCache.size > 4 && cacheTotalChars > MAX_CACHE_CHARS)) {
+    const oldestKey = dataUrlCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldestVal = dataUrlCache.get(oldestKey);
+    if (oldestVal) cacheTotalChars -= oldestVal.src.length;
+    dataUrlCache.delete(oldestKey);
   }
   return value;
 }
 
+// Lightweight set of already-decoded binary image URLs (strings only, zero pixel bytes in JS heap).
+const loadedImageUrls = new Set<string>();
+const MAX_LOADED_URLS = 512;
+
+export function markImageUrlLoaded(url: string): void {
+  if (!url) return;
+  if (loadedImageUrls.has(url)) {
+    loadedImageUrls.delete(url);
+  }
+  loadedImageUrls.add(url);
+  if (loadedImageUrls.size > MAX_LOADED_URLS) {
+    const oldest = loadedImageUrls.values().next().value;
+    if (oldest !== undefined) loadedImageUrls.delete(oldest);
+  }
+}
+
+export function isImageUrlLoaded(url: string): boolean {
+  return Boolean(url) && loadedImageUrls.has(url);
+}
+
+function getPdimgBaseUrl(): string {
+  if (typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent || '')) {
+    return 'http://pdimg.localhost';
+  }
+  return 'pdimg://localhost';
+}
+
 export function clearImageDataCache(): void {
   dataUrlCache.clear();
+  cacheTotalChars = 0;
+  loadedImageUrls.clear();
   while (viewerLoadQueue.length > 0) {
     viewerLoadQueue.shift()!.cancel();
   }
@@ -209,6 +247,66 @@ export const api = {
       q.set('v', String(cacheKey));
     }
     return `/api/photo/image?${q.toString()}`;
+  },
+
+  getBinaryImageUrl(
+    folder: string,
+    fileName: string,
+    variant: 'small' | 'view' | 'original',
+    cacheKey?: number,
+    fileSize?: number,
+    modifiedAt?: number
+  ): string {
+    const q = new URLSearchParams({
+      folder,
+      file: fileName,
+      variant,
+    });
+    if (cacheKey !== undefined) {
+      q.set('v', String(cacheKey));
+    }
+    if (fileSize !== undefined && fileSize > 0 && modifiedAt !== undefined && modifiedAt > 0) {
+      q.set('s', String(fileSize));
+      q.set('m', String(modifiedAt));
+    }
+    if (isTauriRuntime()) {
+      return `${getPdimgBaseUrl()}/photo?${q.toString()}`;
+    }
+    return `/api/photo/image?${q.toString()}`;
+  },
+
+  getBinaryRecycleBinUrl(recycleId: string): string {
+    const encoded = encodeURIComponent(recycleId);
+    if (isTauriRuntime()) {
+      return `${getPdimgBaseUrl()}/bin?id=${encoded}`;
+    }
+    return `/api/recycle-bin/image?id=${encoded}`;
+  },
+
+  isImageUrlLoaded(url: string): boolean {
+    return isImageUrlLoaded(url);
+  },
+
+  markImageUrlLoaded(url: string): void {
+    markImageUrlLoaded(url);
+  },
+
+  getPhotoMeta(folder: string, fileName: string): Promise<CachedImageRecord | null> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<CachedImageRecord>('get_photo_meta', { folder, fileName });
+    }
+    return Promise.resolve(null);
+  },
+
+  getCachedImageEntry(
+    folder: string,
+    fileName: string,
+    variant: 'small' | 'view' | 'original',
+    cacheKey?: number
+  ): ImageWithMeta | null {
+    if (!isTauriRuntime()) return null;
+    const key = `${folder}|${fileName}|${variant}|${cacheKey ?? 0}`;
+    return dataUrlCache.get(key) ?? null;
   },
 
   async resolveImageWithMeta(

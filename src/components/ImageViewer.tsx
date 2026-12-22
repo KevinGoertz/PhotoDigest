@@ -2,15 +2,15 @@ import {
   ChevronLeft,
   ChevronRight,
   Grid,
+  ImageOff,
   Info,
   Trash2,
   Undo2,
   X,
 } from 'lucide-react';
-import { useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, formatDateShort, formatFileSize, isTauriRuntime } from '../api';
 import { CachedImageRecord } from '../types';
-import { PhotoImage } from './PhotoImage';
 import { StarRating } from './StarRating';
 
 interface ImageViewerProps {
@@ -31,6 +31,13 @@ interface ImageViewerProps {
   onPhotoMetaLoaded?: (fileName: string, meta: CachedImageRecord) => void;
 }
 
+interface DisplayedFrame {
+  folder: string;
+  key: string;
+  src: string;
+  alt: string;
+}
+
 export function ImageViewer({
   folder,
   photos,
@@ -49,38 +56,151 @@ export function ImageViewer({
   onPhotoMetaLoaded,
 }: ImageViewerProps) {
   const photo = photos[currentIndex];
+  const isTauri = isTauriRuntime();
+  const photoFileName = photo?.fileName ?? '';
+  const photoFileSize = photo?.fileSize;
+  const photoModifiedAt = photo?.modifiedAt ?? 0;
+  const photoIsUncached = Boolean(photo && photo.updatedAt === 0);
+  const targetCacheKey = photo ? cacheVersion + photoModifiedAt : 0;
+  const targetUrl = photo
+    ? api.getBinaryImageUrl(folder, photoFileName, 'view', targetCacheKey, photoFileSize, photoModifiedAt)
+    : '';
+  const targetKey = targetUrl;
 
-  // Background preload adjacent images after a brief settle so rapid arrow navigation stays instant
+  const onMetaLoadedRef = useRef(onPhotoMetaLoaded);
+  onMetaLoadedRef.current = onPhotoMetaLoaded;
+
+  const syncHit = targetUrl && (!isTauri || api.isImageUrlLoaded(targetUrl)) ? targetUrl : null;
+
+  const [displayed, setDisplayed] = useState<DisplayedFrame | null>(null);
+  const [loadingSlow, setLoadingSlow] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const photosRef = useRef(photos);
+  photosRef.current = photos;
+
+  // Load the active image via raw binary stream (`pdimg://` in Tauri) without ever flashing
+  // a blank/black screen: keep showing the previous frame until the next bitmap is decoded.
   useEffect(() => {
+    if (!photoFileName || !targetUrl) return;
+    let cancelled = false;
+    setLoadError(null);
+
+    if (syncHit) {
+      setLoadingSlow(false);
+      setDisplayed((prev) =>
+        prev?.key === targetKey && prev.src === syncHit
+          ? prev
+          : { folder, key: targetKey, src: syncHit, alt: photoFileName }
+      );
+      return;
+    }
+
+    const slowTimer = window.setTimeout(() => {
+      if (!cancelled) setLoadingSlow(true);
+    }, 180);
+
+    const preImg = new Image();
+    preImg.decoding = 'async';
+    preImg.src = targetUrl;
+
+    const finalizeSuccess = () => {
+      if (cancelled) return;
+      window.clearTimeout(slowTimer);
+      api.markImageUrlLoaded(targetUrl);
+      setDisplayed({ folder, key: targetKey, src: targetUrl, alt: photoFileName });
+      setLoadingSlow(false);
+    };
+
+    const finalizeError = () => {
+      if (cancelled) return;
+      window.clearTimeout(slowTimer);
+      setLoadingSlow(false);
+      setLoadError('Unable to load image');
+    };
+
+    if (typeof preImg.decode === 'function') {
+      preImg.decode().then(finalizeSuccess, () => {
+        if (preImg.complete && preImg.naturalWidth > 0) {
+          finalizeSuccess();
+        } else {
+          finalizeError();
+        }
+      });
+    } else {
+      preImg.onload = finalizeSuccess;
+      preImg.onerror = finalizeError;
+    }
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(slowTimer);
+      preImg.onload = null;
+      preImg.onerror = null;
+    };
+  }, [folder, photoFileName, targetUrl, targetKey, syncHit]);
+
+  // Non-blocking EXIF/rating hydration for uncached photos only (`updatedAt === 0`).
+  // Cached photos already have full metadata from `list_folder_photos` (zero extra IPC).
+  useEffect(() => {
+    if (!isTauri || !photoFileName || !photoIsUncached) return;
+    let cancelled = false;
+    api
+      .getPhotoMeta(folder, photoFileName)
+      .then((meta) => {
+        if (!cancelled && meta && onMetaLoadedRef.current) {
+          onMetaLoadedRef.current(photoFileName, meta);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isTauri, folder, photoFileName, photoIsUncached]);
+
+  // Background preload next 2 photos and previous photo directly as decoded WebView2 bitmaps
+  useEffect(() => {
+    if (!photoFileName) return;
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      const offsets = [1, -1];
+      const list = photosRef.current;
+      const offsets = [1, 2, -1];
       offsets.forEach((delta) => {
         const idx = currentIndex + delta;
-        const target = photos[idx];
+        const target = list[idx];
         if (!target) return;
-        if (isTauriRuntime()) {
-          api
-            .resolveImageWithMeta(
-              folder,
-              target.fileName,
-              'view',
-              cacheVersion + target.modifiedAt,
-              'preload'
-            )
-            .then((res) => {
-              if (res.meta && onPhotoMetaLoaded) {
-                onPhotoMetaLoaded(target.fileName, res.meta);
-              }
+        const targetKeyOffset = cacheVersion + target.modifiedAt;
+        const url = api.getBinaryImageUrl(
+          folder,
+          target.fileName,
+          'view',
+          targetKeyOffset,
+          target.fileSize,
+          target.modifiedAt
+        );
+        if (api.isImageUrlLoaded(url)) return;
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = url;
+        if (typeof img.decode === 'function') {
+          img
+            .decode()
+            .then(() => {
+              if (!cancelled) api.markImageUrlLoaded(url);
             })
             .catch(() => {});
         } else {
-          const img = new Image();
-          img.src = api.getImageUrl(folder, target.fileName, 'view', cacheVersion + target.modifiedAt);
+          img.onload = () => {
+            if (!cancelled) api.markImageUrlLoaded(url);
+          };
         }
       });
-    }, 120);
-    return () => window.clearTimeout(timer);
-  }, [folder, photos, currentIndex, cacheVersion, onPhotoMetaLoaded]);
+    }, 60);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [folder, photoFileName, currentIndex, cacheVersion]);
 
   if (!photo) {
     return (
@@ -100,27 +220,56 @@ export function ImageViewer({
   }
 
   const exif = photo.exif;
+  const activeFrame =
+    syncHit !== null
+      ? { src: syncHit, alt: photo.fileName, isStale: false }
+      : displayed && displayed.folder === folder
+      ? { src: displayed.src, alt: displayed.alt, isStale: displayed.key !== targetKey }
+      : null;
 
   return (
     <div className="flex-1 flex min-h-0 overflow-hidden bg-[var(--bg-stage)] text-neutral-100">
       {/* Main Viewing Stage */}
       <div className="flex-1 flex flex-col min-w-0 relative">
         <div className="flex-1 relative flex items-center justify-center overflow-hidden p-4 select-none">
-          <PhotoImage
-            key={`${folder}|${photo.fileName}|${cacheVersion + photo.modifiedAt}`}
-            folder={folder}
-            fileName={photo.fileName}
-            variant="view"
-            cacheKey={cacheVersion + photo.modifiedAt}
-            alt={photo.fileName}
-            loading="eager"
-            onMetaLoaded={
-              onPhotoMetaLoaded
-                ? (meta) => onPhotoMetaLoaded(photo.fileName, meta)
-                : undefined
-            }
-            className="max-w-full max-h-full object-contain rounded-[2px] shadow-2xl"
-          />
+          {loadingSlow && !loadError && (
+            <div
+              className="absolute top-0 left-0 right-0 h-[2px] bg-white/10 overflow-hidden pointer-events-none z-10"
+              aria-hidden="true"
+            >
+              <div className="h-full w-1/3 bg-[var(--accent)] animate-pulse" />
+            </div>
+          )}
+
+          {activeFrame ? (
+            <img
+              src={activeFrame.src}
+              alt={activeFrame.alt}
+              decoding="async"
+              referrerPolicy="no-referrer"
+              onLoad={() => api.markImageUrlLoaded(activeFrame.src)}
+              onError={() => {
+                if (!activeFrame.isStale) setLoadError('Unable to load image');
+              }}
+              className="max-w-full max-h-full object-contain rounded-[2px] shadow-2xl"
+            />
+          ) : loadError ? (
+            <div className="flex flex-col items-center justify-center gap-2 text-neutral-400 p-6 text-center">
+              <ImageOff className="w-6 h-6 opacity-70" />
+              <span className="text-xs font-mono max-w-md break-words">{loadError}</span>
+            </div>
+          ) : (
+            <div
+              className="w-full max-w-2xl aspect-[3/2] rounded-[2px] bg-white/5 animate-pulse"
+              aria-label={`Loading ${photo.fileName}`}
+            />
+          )}
+
+          {loadError && activeFrame && (
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-md bg-black/75 border border-white/10 text-[11px] font-mono text-red-300 backdrop-blur-sm max-w-md truncate">
+              {photo.fileName}: {loadError}
+            </div>
+          )}
 
           {/* Prev Button */}
           <button

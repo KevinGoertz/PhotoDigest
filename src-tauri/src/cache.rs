@@ -206,15 +206,109 @@ fn open_db(dir_path: &Path, directory_label: &str) -> Result<Connection, String>
     Ok(conn)
 }
 
+const MAX_READONLY_CONNS: usize = 8;
+
+struct PooledReadConn {
+    dir: PathBuf,
+    conn: Arc<Mutex<Connection>>,
+    last_used: u64,
+}
+
+struct ReadConnPool {
+    entries: Vec<PooledReadConn>,
+    clock: u64,
+}
+
+fn readonly_pool() -> &'static Mutex<ReadConnPool> {
+    static POOL: OnceLock<Mutex<ReadConnPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        Mutex::new(ReadConnPool {
+            entries: Vec::new(),
+            clock: 0,
+        })
+    })
+}
+
+/// Drops a pooled read-only connection for `dir_path` (e.g. after a full rebuild or query error).
+pub fn invalidate_readonly_conn(dir_path: &Path) {
+    let mut pool = readonly_pool().lock().unwrap_or_else(|e| e.into_inner());
+    pool.entries.retain(|e| e.dir != dir_path);
+}
+
+fn is_unc_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("\\\\") || s.starts_with("//")
+}
+
+fn open_db_readonly_raw(dir_path: &Path) -> Option<Connection> {
+    let db_path = dir_path.join(CACHE_DB_FILENAME);
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&db_path, flags).ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    // Keep 16 MB of hot SQLite B-tree pages in RAM; use mmap only on local drives
+    // (avoiding potential Windows in-page errors if an SMB share drops mid-read).
+    if is_unc_path(dir_path) {
+        let _ = conn.execute_batch(
+            "PRAGMA cache_size = -16000;
+             PRAGMA temp_store = MEMORY;",
+        );
+    } else {
+        let _ = conn.execute_batch(
+            "PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 67108864;
+             PRAGMA temp_store = MEMORY;",
+        );
+    }
+    Some(conn)
+}
+
+/// Returns a persistent, pooled read-only SQLite connection so browsing a folder never
+/// pays SMB open/stat/schema-read overhead per thumbnail.
+fn get_readonly_conn(dir_path: &Path) -> Option<Arc<Mutex<Connection>>> {
+    {
+        let mut pool = readonly_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.clock = pool.clock.wrapping_add(1);
+        let tick = pool.clock;
+        if let Some(entry) = pool.entries.iter_mut().find(|e| e.dir == dir_path) {
+            entry.last_used = tick;
+            return Some(entry.conn.clone());
+        }
+    }
+
+    let conn = open_db_readonly_raw(dir_path)?;
+    let arc = Arc::new(Mutex::new(conn));
+
+    let mut pool = readonly_pool().lock().unwrap_or_else(|e| e.into_inner());
+    pool.clock = pool.clock.wrapping_add(1);
+    let tick = pool.clock;
+    if let Some(entry) = pool.entries.iter_mut().find(|e| e.dir == dir_path) {
+        entry.last_used = tick;
+        return Some(entry.conn.clone());
+    }
+    if pool.entries.len() >= MAX_READONLY_CONNS {
+        if let Some((idx, _)) = pool
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.last_used)
+        {
+            pool.entries.remove(idx);
+        }
+    }
+    pool.entries.push(PooledReadConn {
+        dir: dir_path.to_path_buf(),
+        conn: arc.clone(),
+        last_used: tick,
+    });
+    Some(arc)
+}
+
 fn open_db_readonly_if_exists(dir_path: &Path) -> Option<Connection> {
     let db_path = dir_path.join(CACHE_DB_FILENAME);
     if !db_path.exists() {
         return None;
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(&db_path, flags).ok()?;
-    let _ = conn.busy_timeout(Duration::from_secs(5));
-    Some(conn)
+    open_db_readonly_raw(dir_path)
 }
 
 pub fn encode_resized_jpeg(img: &DynamicImage, max_edge: u32, quality: u8) -> Result<Vec<u8>, String> {
@@ -254,9 +348,10 @@ pub fn list_folder_fast(
     let mut cached_map: HashMap<String, CachedImageRecord> = HashMap::new();
     let db_size_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
 
-    if db_size_bytes > 0 {
-        if let Some(conn) = open_db_readonly_if_exists(dir_path) {
-            if let Ok(mut stmt) = conn.prepare(
+    if let Some(conn_arc) = get_readonly_conn(dir_path) {
+        let mut ok = false;
+        if let Ok(conn) = conn_arc.lock() {
+            if let Ok(mut stmt) = conn.prepare_cached(
                 "SELECT file_name, file_size, modified_at, rating, width, height,
                         date_taken, exif_json, cache_max_edge, updated_at
                  FROM images",
@@ -285,8 +380,12 @@ pub fn list_folder_fast(
                     for r in rows.flatten() {
                         cached_map.insert(r.file_name.clone(), r);
                     }
+                    ok = true;
                 }
             }
+        }
+        if !ok {
+            invalidate_readonly_conn(dir_path);
         }
     }
 
@@ -371,6 +470,9 @@ pub fn sync_directory_cache(
     let disk_entries = list_image_entries_fast(dir_path);
     let disk_set: HashSet<String> = disk_entries.iter().map(|e| e.0.clone()).collect();
 
+    if force_rebuild {
+        invalidate_readonly_conn(dir_path);
+    }
     let mut existing: HashMap<String, (u64, i64, u32)> = HashMap::new();
     {
         let lock = get_dir_lock(dir_path);
@@ -465,6 +567,69 @@ pub fn sync_directory_cache(
     Ok((records, db_size_bytes, rebuilt_count))
 }
 
+/// Ultra-fast cached BLOB-only read for the binary custom protocol (`pdimg://`).
+/// Reuses the pooled read-only SQLite connection and compiled statement (`prepare_cached`),
+/// selects only the requested image BLOB (never parsing EXIF JSON), and skips per-file SMB
+/// `stat()` calls when `expected_size` / `expected_mtime` come from `list_folder_photos`.
+pub fn lookup_cached_blob_fast(
+    dir_path: &Path,
+    file_name: &str,
+    variant: &str,
+    max_edge: u32,
+    expected_size: Option<u64>,
+    expected_mtime: Option<i64>,
+) -> Option<Vec<u8>> {
+    let conn_arc = get_readonly_conn(dir_path)?;
+    let sql = if variant == "small" {
+        "SELECT thumb_small, file_size, modified_at, cache_max_edge FROM images WHERE file_name = ?1"
+    } else {
+        "SELECT thumb_view, file_size, modified_at, cache_max_edge FROM images WHERE file_name = ?1"
+    };
+
+    let mut failed = false;
+    let result = {
+        let conn = conn_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let query_res = conn.prepare_cached(sql).and_then(|mut stmt| {
+            stmt.query_row(params![file_name], |row| {
+                let blob: Option<Vec<u8>> = row.get(0)?;
+                let c_size: i64 = row.get(1)?;
+                let c_mtime: i64 = row.get(2)?;
+                let c_edge: u32 = row.get(3)?;
+                Ok((blob, c_size as u64, c_mtime, c_edge))
+            })
+            .optional()
+        });
+
+        match query_res {
+            Ok(Some((Some(blob), c_size, c_mtime, c_edge))) => {
+                if blob.is_empty() {
+                    None
+                } else if variant != "small" && c_edge != max_edge {
+                    None
+                } else if let (Some(es), Some(em)) = (expected_size, expected_mtime) {
+                    if c_size == es && c_mtime == em {
+                        Some(blob)
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(blob)
+                }
+            }
+            Ok(_) => None,
+            Err(_) => {
+                failed = true;
+                None
+            }
+        }
+    };
+
+    if failed {
+        invalidate_readonly_conn(dir_path);
+    }
+    result
+}
+
 /// Fast read-only cache check (zero image decoding, zero SMB write locks).
 pub fn lookup_cached_thumbnail_and_meta(
     dir_path: &Path,
@@ -474,37 +639,49 @@ pub fn lookup_cached_thumbnail_and_meta(
     variant: &str,
     max_edge: u32,
 ) -> Option<(Vec<u8>, CachedImageRecord)> {
-    let col = if variant == "small" {
-        "thumb_small"
+    let conn_arc = get_readonly_conn(dir_path)?;
+    let sql = if variant == "small" {
+        "SELECT thumb_small, cache_max_edge, file_size, modified_at, rating, width, height, date_taken, exif_json, updated_at
+         FROM images WHERE file_name = ?1"
     } else {
-        "thumb_view"
+        "SELECT thumb_view, cache_max_edge, file_size, modified_at, rating, width, height, date_taken, exif_json, updated_at
+         FROM images WHERE file_name = ?1"
     };
 
-    let conn = open_db_readonly_if_exists(dir_path)?;
-    let sql = format!(
-        "SELECT {col}, cache_max_edge, file_size, modified_at, rating, width, height, date_taken, exif_json, updated_at
-         FROM images WHERE file_name = ?1"
-    );
-    let row_opt = conn
-        .query_row(&sql, params![file_name], |row| {
-            let blob: Option<Vec<u8>> = row.get(0)?;
-            let c_edge: u32 = row.get(1)?;
-            let c_size: i64 = row.get(2)?;
-            let c_mtime: i64 = row.get(3)?;
-            let rating_val: i64 = row.get(4)?;
-            let width: u32 = row.get(5)?;
-            let height: u32 = row.get(6)?;
-            let date_taken: String = row.get(7)?;
-            let exif_str: String = row.get(8)?;
-            let updated_at: i64 = row.get(9)?;
-            Ok((
-                blob, c_edge, c_size, c_mtime, rating_val, width, height, date_taken, exif_str,
-                updated_at,
-            ))
-        })
-        .optional()
-        .ok()
-        .flatten();
+    let mut failed = false;
+    let row_opt = {
+        let conn = conn_arc.lock().unwrap_or_else(|e| e.into_inner());
+        match conn.prepare_cached(sql).and_then(|mut stmt| {
+            stmt.query_row(params![file_name], |row| {
+                let blob: Option<Vec<u8>> = row.get(0)?;
+                let c_edge: u32 = row.get(1)?;
+                let c_size: i64 = row.get(2)?;
+                let c_mtime: i64 = row.get(3)?;
+                let rating_val: i64 = row.get(4)?;
+                let width: u32 = row.get(5)?;
+                let height: u32 = row.get(6)?;
+                let date_taken: String = row.get(7)?;
+                let exif_str: String = row.get(8)?;
+                let updated_at: i64 = row.get(9)?;
+                Ok((
+                    blob, c_edge, c_size, c_mtime, rating_val, width, height, date_taken, exif_str,
+                    updated_at,
+                ))
+            })
+            .optional()
+        }) {
+            Ok(opt) => opt,
+            Err(_) => {
+                failed = true;
+                None
+            }
+        }
+    };
+
+    if failed {
+        invalidate_readonly_conn(dir_path);
+        return None;
+    }
 
     if let Some((Some(blob), c_edge, c_size, c_mtime, r, w, h, dt, exif_str, updated_at)) = row_opt {
         if !blob.is_empty()
