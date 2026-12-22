@@ -90,3 +90,15 @@ export interface RepoFileInfo {
   exists: boolean;
   preview: string;
 }
+
+export interface BackgroundScanStatus {
+  state: 'idle' | 'scanning' | 'paused' | 'complete' | 'error';
+  cachedFiles: number;
+  totalFiles: number;
+  scannedFolders: number;
+  totalFolders: number;
+  currentFolder: string;
+  currentFile: string;
+  percent: number;
+  lastError?: string;
+}

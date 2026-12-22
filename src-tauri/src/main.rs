@@ -6,6 +6,7 @@
 mod cache;
 mod commands;
 mod exif;
+mod scanner;
 
 fn main() {
     tauri::Builder::default()
@@ -41,6 +42,10 @@ fn main() {
             commands::rebuild_cache,
             commands::get_repo_info,
             commands::run_python_bulk_rename,
+            commands::start_background_scan,
+            commands::pause_background_scan,
+            commands::set_background_scan_focus,
+            commands::get_background_scan_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PhotoDigest");

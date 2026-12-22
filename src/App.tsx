@@ -19,6 +19,7 @@ import { SnapshotGrid } from './components/SnapshotGrid';
 import { useTheme } from './hooks/useTheme';
 import {
   AppConfig,
+  BackgroundScanStatus,
   CachedImageRecord,
   DirectoryNode,
   DirectorySortOrder,
@@ -85,6 +86,7 @@ export default function App() {
   const [undoCount, setUndoCount] = useState(0);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [scanStatus, setScanStatus] = useState<BackgroundScanStatus | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const initializedRef = useRef(false);
@@ -210,6 +212,9 @@ export default function App() {
         const firstFolder = findFirstFolderWithPhotos(root) ?? '';
         setSelectedFolder(firstFolder);
         await Promise.all([loadFolder(firstFolder, 'all'), refreshUndoCount()]);
+        await api.setBackgroundScanFocus(firstFolder, null);
+        const status = await api.startBackgroundScan();
+        setScanStatus(status);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to initialize library';
         setFolderError(msg);
@@ -218,6 +223,53 @@ export default function App() {
       }
     })();
   }, [refreshTree, loadFolder, refreshUndoCount, showToast]);
+
+  const focusedFileName = !isRecycleBinSelected ? photos[selectedIndex]?.fileName ?? null : null;
+
+  // Keep the background cache scanner prioritized around whatever folder/photo the user is viewing.
+  useEffect(() => {
+    if (!initializedRef.current || isRecycleBinSelected) return;
+    api.setBackgroundScanFocus(selectedFolder, focusedFileName).catch(() => {});
+  }, [selectedFolder, focusedFileName, isRecycleBinSelected]);
+
+  // Poll scan progress only while Settings is open or a scan is actively running (stops at 100%).
+  useEffect(() => {
+    if (!settingsOpen && scanStatus?.state !== 'scanning') return;
+    let active = true;
+    const fetchStatus = () => {
+      api
+        .getBackgroundScanStatus()
+        .then((next) => {
+          if (active) setScanStatus(next);
+        })
+        .catch(() => {});
+    };
+    fetchStatus();
+    const timer = window.setInterval(fetchStatus, 1800);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [settingsOpen, scanStatus?.state]);
+
+  const handleStartScan = useCallback(async () => {
+    try {
+      await api.setBackgroundScanFocus(selectedFolder, focusedFileName);
+      const status = await api.startBackgroundScan();
+      setScanStatus(status);
+    } catch {
+      // ignore
+    }
+  }, [selectedFolder, focusedFileName]);
+
+  const handlePauseScan = useCallback(async () => {
+    try {
+      const status = await api.pauseBackgroundScan();
+      setScanStatus(status);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const handleSelectFolder = useCallback(
     (folderPath: string) => {
@@ -423,9 +475,13 @@ export default function App() {
             const target = findFirstFolderWithPhotos(root) ?? '';
             setSelectedFolder(target);
             await loadFolder(target, 'all');
+            await api.setBackgroundScanFocus(target, null);
           } else if (!isRecycleBinSelected) {
             await loadFolder(selectedFolder, ratingFilter);
+            await api.setBackgroundScanFocus(selectedFolder, photos[selectedIndex]?.fileName ?? null);
           }
+          const status = await api.startBackgroundScan();
+          setScanStatus(status);
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Unable to load library';
           setFolderError(msg);
@@ -804,6 +860,9 @@ export default function App() {
         config={config}
         currentFolder={selectedFolder}
         themePreference={themePreference}
+        scanStatus={scanStatus}
+        onStartScan={handleStartScan}
+        onPauseScan={handlePauseScan}
         onClose={() => setSettingsOpen(false)}
         onSaveConfig={handleSaveConfig}
         onThemeChange={setThemePreference}
@@ -813,6 +872,7 @@ export default function App() {
             loadFolder(selectedFolder, ratingFilter);
           }
           refreshTree(config.dirSortOrder);
+          handleStartScan();
           showToast('Disk cache rebuilt');
         }}
       />

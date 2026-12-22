@@ -1,5 +1,6 @@
 import {
   AppConfig,
+  BackgroundScanStatus,
   CachedImageRecord,
   DirectoryCacheStats,
   DirectoryNode,
@@ -479,6 +480,64 @@ export const api = {
       return { files };
     }
     return requestJson('/api/repo/info');
+  },
+
+  startBackgroundScan(): Promise<BackgroundScanStatus> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<BackgroundScanStatus>('start_background_scan');
+    }
+    return Promise.resolve({
+      state: 'idle',
+      cachedFiles: 0,
+      totalFiles: 0,
+      scannedFolders: 0,
+      totalFolders: 0,
+      currentFolder: '',
+      currentFile: '',
+      percent: 0,
+    });
+  },
+
+  pauseBackgroundScan(): Promise<BackgroundScanStatus> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<BackgroundScanStatus>('pause_background_scan');
+    }
+    return Promise.resolve({
+      state: 'paused',
+      cachedFiles: 0,
+      totalFiles: 0,
+      scannedFolders: 0,
+      totalFolders: 0,
+      currentFolder: '',
+      currentFile: '',
+      percent: 0,
+    });
+  },
+
+  setBackgroundScanFocus(folder: string, fileName?: string | null): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<void>('set_background_scan_focus', {
+        folder,
+        fileName: fileName ?? null,
+      });
+    }
+    return Promise.resolve();
+  },
+
+  getBackgroundScanStatus(): Promise<BackgroundScanStatus> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<BackgroundScanStatus>('get_background_scan_status');
+    }
+    return Promise.resolve({
+      state: 'idle',
+      cachedFiles: 0,
+      totalFiles: 0,
+      scannedFolders: 0,
+      totalFolders: 0,
+      currentFolder: '',
+      currentFile: '',
+      percent: 0,
+    });
   },
 };
 

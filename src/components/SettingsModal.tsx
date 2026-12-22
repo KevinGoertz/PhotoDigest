@@ -1,8 +1,9 @@
-import { Database, FolderOpen, RefreshCw, X } from 'lucide-react';
+import { Database, FolderOpen, Pause, Play, RefreshCw, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api, formatDateShort, formatFileSize, isTauriRuntime } from '../api';
 import {
   AppConfig,
+  BackgroundScanStatus,
   DirectoryCacheStats,
   DirectorySortOrder,
   RepoFileInfo,
@@ -16,6 +17,9 @@ interface SettingsModalProps {
   config: AppConfig;
   currentFolder: string;
   themePreference: ThemePreference;
+  scanStatus: BackgroundScanStatus | null;
+  onStartScan: () => void;
+  onPauseScan: () => void;
   onClose: () => void;
   onSaveConfig: (next: AppConfig) => Promise<void>;
   onThemeChange: (pref: ThemePreference) => void;
@@ -47,6 +51,9 @@ export function SettingsModal({
   config,
   currentFolder,
   themePreference,
+  scanStatus,
+  onStartScan,
+  onPauseScan,
   onClose,
   onSaveConfig,
   onThemeChange,
@@ -364,6 +371,70 @@ export function SettingsModal({
                   </button>
                 </div>
               </div>
+
+              {isTauriRuntime() && scanStatus && (
+                <div className="p-3 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-[var(--text-primary)] font-medium">
+                      {scanStatus.state === 'complete'
+                        ? 'Background Library Scan — Complete (100% cached)'
+                        : scanStatus.state === 'paused'
+                        ? 'Background Library Scan — Paused'
+                        : scanStatus.state === 'scanning'
+                        ? 'Background Library Scan — Running'
+                        : 'Background Library Scan'}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                        {scanStatus.totalFiles > 0
+                          ? `${scanStatus.cachedFiles}/${scanStatus.totalFiles} files · ${scanStatus.percent.toFixed(1)}%`
+                          : scanStatus.state === 'complete'
+                          ? '0 files'
+                          : 'Discovering folders…'}
+                      </span>
+                      {scanStatus.state === 'scanning' ? (
+                        <button
+                          type="button"
+                          onClick={onPauseScan}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors whitespace-nowrap"
+                        >
+                          <Pause className="w-3 h-3" />
+                          Pause
+                        </button>
+                      ) : scanStatus.state === 'complete' ? (
+                        <button
+                          type="button"
+                          onClick={onStartScan}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors whitespace-nowrap"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          Re-check
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={onStartScan}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] transition-colors whitespace-nowrap"
+                        >
+                          <Play className="w-3 h-3" />
+                          {scanStatus.state === 'paused' ? 'Resume' : 'Start Scan'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                    <div
+                      className="h-full bg-[var(--accent)] transition-all duration-300"
+                      style={{ width: `${Math.min(100, Math.max(0, scanStatus.percent))}%` }}
+                    />
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] font-mono truncate">
+                    {scanStatus.state === 'scanning' && scanStatus.currentFolder
+                      ? `Priority queue: ${scanStatus.currentFolder}${scanStatus.currentFile ? ` / ${scanStatus.currentFile}` : ''}`
+                      : `Scans near current photo → current folder → closest folders, then stops at 100%`}
+                  </div>
+                </div>
+              )}
 
               {cacheLoading ? (
                 <div className="py-8 text-center text-xs text-[var(--text-muted)]">Scanning directory databases…</div>

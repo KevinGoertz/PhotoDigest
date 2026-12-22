@@ -172,7 +172,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn should_skip_dir_name(name: &str) -> bool {
+pub(crate) fn should_skip_dir_name(name: &str) -> bool {
     if name.starts_with('.') || name == RECYCLE_BIN_DIR {
         return true;
     }
@@ -214,7 +214,7 @@ fn config_cache() -> &'static RwLock<Option<AppConfig>> {
     CACHE.get_or_init(|| RwLock::new(None))
 }
 
-fn load_config_inner() -> AppConfig {
+pub(crate) fn load_config_inner() -> AppConfig {
     if let Ok(guard) = config_cache().read() {
         if let Some(ref cfg) = *guard {
             return cfg.clone();
@@ -458,6 +458,7 @@ pub async fn save_config(config: AppConfig) -> Result<AppConfig, String> {
         if let Ok(mut guard) = config_cache().write() {
             *guard = Some(sanitized.clone());
         }
+        crate::scanner::stop_background_scan();
         Ok(sanitized)
     })
     .await
@@ -1500,6 +1501,36 @@ pub async fn run_python_bulk_rename(
     })
     .await
     .map_err(|e| format!("Task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn start_background_scan() -> Result<crate::scanner::BackgroundScanStatus, String> {
+    let cfg = load_config_inner();
+    let scan_cfg = crate::scanner::ScanConfig {
+        library_path: PathBuf::from(&cfg.library_path),
+        max_edge: cfg.view_max_edge,
+        quality: cfg.thumb_quality,
+    };
+    Ok(crate::scanner::start_background_scan(scan_cfg))
+}
+
+#[tauri::command]
+pub async fn pause_background_scan() -> Result<crate::scanner::BackgroundScanStatus, String> {
+    Ok(crate::scanner::pause_background_scan())
+}
+
+#[tauri::command]
+pub async fn set_background_scan_focus(
+    folder: String,
+    file_name: Option<String>,
+) -> Result<(), String> {
+    crate::scanner::set_background_scan_focus(folder, file_name);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_background_scan_status() -> Result<crate::scanner::BackgroundScanStatus, String> {
+    Ok(crate::scanner::get_background_scan_status())
 }
 
 #[cfg(test)]

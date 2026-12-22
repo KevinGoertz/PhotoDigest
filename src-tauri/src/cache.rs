@@ -630,6 +630,50 @@ pub fn lookup_cached_blob_fast(
     result
 }
 
+/// Returns `(file_size, modified_at, cache_max_edge, has_both_blobs)` for every row in `dir_path`'s
+/// `image_cache.db` without pulling any JPEG BLOB bytes over disk/SMB.
+pub fn get_cached_fresh_map(dir_path: &Path) -> HashMap<String, (u64, i64, u32, bool)> {
+    let mut map = HashMap::new();
+    let Some(conn_arc) = get_readonly_conn(dir_path) else {
+        return map;
+    };
+
+    let mut failed = false;
+    {
+        let conn = conn_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let res = conn
+            .prepare_cached(
+                "SELECT file_name, file_size, modified_at, cache_max_edge,
+                        (thumb_small IS NOT NULL AND length(thumb_small) > 0
+                         AND thumb_view IS NOT NULL AND length(thumb_view) > 0)
+                 FROM images",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? as u64,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, u32>(3)?,
+                        row.get::<_, bool>(4)?,
+                    ))
+                })?;
+                for r in rows.flatten() {
+                    map.insert(r.0, (r.1, r.2, r.3, r.4));
+                }
+                Ok(())
+            });
+        if res.is_err() {
+            failed = true;
+        }
+    }
+
+    if failed {
+        invalidate_readonly_conn(dir_path);
+    }
+    map
+}
+
 /// Fast read-only cache check (zero image decoding, zero SMB write locks).
 pub fn lookup_cached_thumbnail_and_meta(
     dir_path: &Path,
