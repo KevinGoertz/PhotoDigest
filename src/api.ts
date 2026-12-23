@@ -133,7 +133,7 @@ function cacheImageEntry(key: string, value: ImageWithMeta): ImageWithMeta {
 
 // Lightweight set of already-decoded binary image URLs (strings only, zero pixel bytes in JS heap).
 const loadedImageUrls = new Set<string>();
-const MAX_LOADED_URLS = 512;
+const MAX_LOADED_URLS = 1500;
 
 export function markImageUrlLoaded(url: string): void {
   if (!url) return;

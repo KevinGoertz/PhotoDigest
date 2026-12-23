@@ -7,9 +7,9 @@
 use crate::cache::{
     encode_and_store_from_bytes, encode_resized_jpeg, file_mtime_ms, get_cached_thumbnail_and_meta,
     get_directory_cache_stats, list_folder_fast, list_image_files_on_disk,
-    lookup_cached_blob_fast, lookup_cached_thumbnail_and_meta, remove_cache_entry,
-    sync_directory_cache, try_claim_cache_job, update_cache_rating, CachedImageRecord,
-    DirectoryCacheStats, CACHE_DB_FILENAME,
+    lookup_cached_blob_fast, lookup_cached_thumbnail_and_meta, record_foreground_activity,
+    remove_cache_entry, sync_directory_cache, try_claim_cache_job, try_claim_encode_slot,
+    update_cache_rating, CachedImageRecord, DirectoryCacheStats, CACHE_DB_FILENAME,
 };
 use crate::exif::{read_exif_metadata, read_exif_metadata_from_bytes, write_exif_rating, ExifMetadata};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -748,6 +748,7 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
             Err(e) => text_error_response(StatusCode::NOT_FOUND, &format!("Preview failed: {e}")),
         }
     } else if path == "/photo" {
+        record_foreground_activity();
         let folder = params.get("folder").map(String::as_str).unwrap_or("");
         let Some(file_name) = params.get("file") else {
             return text_error_response(StatusCode::BAD_REQUEST, "Missing file");
@@ -819,7 +820,9 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
             let mime = image_mime_for_path(&abs_file);
             let resp_bytes = bytes.clone();
 
-            if let Some(guard) = try_claim_cache_job(&abs_file) {
+            if let (Some(guard), Some(encode_slot)) =
+                (try_claim_cache_job(&abs_file), try_claim_encode_slot())
+            {
                 let bg_dir = abs_dir;
                 let bg_label = label.to_string();
                 let bg_file = file_name.clone();
@@ -828,6 +831,7 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
                 let bg_quality = cfg.thumb_quality;
                 tauri::async_runtime::spawn_blocking(move || {
                     let _guard = guard;
+                    let _slot = encode_slot;
                     let exif = read_exif_metadata_from_bytes(&bg_path, &bytes);
                     let _ = encode_and_store_from_bytes(
                         &bg_dir,

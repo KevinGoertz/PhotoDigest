@@ -73,6 +73,7 @@ export function ImageViewer({
   const syncHit = targetUrl && (!isTauri || api.isImageUrlLoaded(targetUrl)) ? targetUrl : null;
 
   const [displayed, setDisplayed] = useState<DisplayedFrame | null>(null);
+  const [loadedKey, setLoadedKey] = useState<string>('');
   const [loadingSlow, setLoadingSlow] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -88,6 +89,7 @@ export function ImageViewer({
 
     if (syncHit) {
       setLoadingSlow(false);
+      setLoadedKey(targetKey);
       setDisplayed((prev) =>
         prev?.key === targetKey && prev.src === syncHit
           ? prev
@@ -108,6 +110,7 @@ export function ImageViewer({
       if (cancelled) return;
       window.clearTimeout(slowTimer);
       api.markImageUrlLoaded(targetUrl);
+      setLoadedKey(targetKey);
       setDisplayed({ folder, key: targetKey, src: targetUrl, alt: photoFileName });
       setLoadingSlow(false);
     };
@@ -158,49 +161,66 @@ export function ImageViewer({
     };
   }, [isTauri, folder, photoFileName, photoIsUncached]);
 
-  // Background preload next 2 photos and previous photo directly as decoded WebView2 bitmaps
+  // Background preload neighbors sequentially AFTER the active photo finishes loading
+  // so uncached SMB folders never get flooded with parallel raw image reads.
   useEffect(() => {
-    if (!photoFileName) return;
+    if (!photoFileName || !targetKey || loadedKey !== targetKey) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       const list = photosRef.current;
       const offsets = [1, 2, -1];
-      offsets.forEach((delta) => {
-        const idx = currentIndex + delta;
-        const target = list[idx];
-        if (!target) return;
-        const targetKeyOffset = cacheVersion + target.modifiedAt;
-        const url = api.getBinaryImageUrl(
-          folder,
-          target.fileName,
-          'view',
-          targetKeyOffset,
-          target.fileSize,
-          target.modifiedAt
-        );
-        if (api.isImageUrlLoaded(url)) return;
-        const img = new Image();
-        img.decoding = 'async';
-        img.src = url;
-        if (typeof img.decode === 'function') {
-          img
-            .decode()
-            .then(() => {
-              if (!cancelled) api.markImageUrlLoaded(url);
-            })
-            .catch(() => {});
-        } else {
-          img.onload = () => {
-            if (!cancelled) api.markImageUrlLoaded(url);
-          };
+      const candidates = offsets
+        .map((delta) => list[currentIndex + delta])
+        .filter((t): t is CachedImageRecord => Boolean(t));
+
+      const preloadNext = async () => {
+        for (const target of candidates) {
+          if (cancelled) return;
+          const targetKeyOffset = cacheVersion + target.modifiedAt;
+          const url = api.getBinaryImageUrl(
+            folder,
+            target.fileName,
+            'view',
+            targetKeyOffset,
+            target.fileSize,
+            target.modifiedAt
+          );
+          if (api.isImageUrlLoaded(url)) continue;
+          await new Promise<void>((resolve) => {
+            const img = new Image();
+            img.decoding = 'async';
+            const done = () => {
+              img.onload = null;
+              img.onerror = null;
+              resolve();
+            };
+            img.src = url;
+            if (typeof img.decode === 'function') {
+              img.decode().then(
+                () => {
+                  if (!cancelled) api.markImageUrlLoaded(url);
+                  done();
+                },
+                () => done()
+              );
+            } else {
+              img.onload = () => {
+                if (!cancelled) api.markImageUrlLoaded(url);
+                done();
+              };
+              img.onerror = done;
+            }
+          });
         }
-      });
-    }, 60);
+      };
+
+      void preloadNext();
+    }, 80);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [folder, photoFileName, currentIndex, cacheVersion]);
+  }, [folder, photoFileName, currentIndex, cacheVersion, loadedKey, targetKey]);
 
   if (!photo) {
     return (

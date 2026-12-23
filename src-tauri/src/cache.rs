@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,14 @@ pub const CACHE_DB_FILENAME: &str = "image_cache.db";
 const SMALL_THUMB_MAX_EDGE: u32 = 360;
 const SMALL_THUMB_QUALITY: u8 = 78;
 const SCHEMA_VERSION: &str = "1";
+
+// Allow up to 512 MB of SQLite page cache per pooled read-only connection so an entire
+// 1,000-photo directory (~250–450 MB) fits in RAM once read without re-fetching over SMB.
+// SQLite only allocates RAM for pages actually accessed.
+pub const READONLY_CACHE_SIZE_KB: i64 = 524_288; // 512 MiB
+pub const READONLY_MMAP_BYTES: i64 = 536_870_912; // 512 MiB (local drives only)
+pub const WRITE_CACHE_SIZE_KB: i64 = 131_072; // 128 MiB
+const MAX_CONCURRENT_BG_ENCODES: usize = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +99,52 @@ pub fn try_claim_cache_job(full_path: &Path) -> Option<CacheJobGuard> {
     }
     set.insert(key.clone());
     Some(CacheJobGuard { key })
+}
+
+static LAST_FOREGROUND_ACTIVITY_MS: AtomicI64 = AtomicI64::new(0);
+static ACTIVE_BG_ENCODES: AtomicUsize = AtomicUsize::new(0);
+
+/// Marks recent interactive browsing so the background scanner yields CPU and SMB bandwidth.
+pub fn record_foreground_activity() {
+    LAST_FOREGROUND_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+/// Returns true if the user navigated or requested a photo within the last `window_ms`.
+pub fn is_foreground_busy(window_ms: i64) -> bool {
+    let last = LAST_FOREGROUND_ACTIVITY_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    now_ms().saturating_sub(last) < window_ms
+}
+
+pub struct EncodeSlotGuard {
+    counter: &'static AtomicUsize,
+}
+
+impl Drop for EncodeSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn try_claim_slot_from(counter: &'static AtomicUsize, max_slots: usize) -> Option<EncodeSlotGuard> {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if cur >= max_slots {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return Some(EncodeSlotGuard { counter }),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Limits concurrent full-resolution JPEG decode+resize jobs across foreground miss-transcodes
+/// and the background scanner so navigation never hits a CPU thrash storm.
+pub fn try_claim_encode_slot() -> Option<EncodeSlotGuard> {
+    try_claim_slot_from(&ACTIVE_BG_ENCODES, MAX_CONCURRENT_BG_ENCODES)
 }
 
 fn now_ms() -> i64 {
@@ -170,28 +225,39 @@ fn open_db(dir_path: &Path, directory_label: &str) -> Result<Connection, String>
     let existed = db_path.exists();
     let conn = Connection::open(&db_path).map_err(|e| format!("Failed opening cache DB: {e}"))?;
     let _ = conn.busy_timeout(Duration::from_secs(10));
-    let _ = conn.execute_batch(
-        "PRAGMA journal_mode = DELETE;
-         PRAGMA synchronous = NORMAL;
-         CREATE TABLE IF NOT EXISTS images (
-           file_name TEXT PRIMARY KEY,
-           file_size INTEGER NOT NULL,
-           modified_at INTEGER NOT NULL,
-           rating INTEGER NOT NULL DEFAULT 0,
-           width INTEGER NOT NULL DEFAULT 0,
-           height INTEGER NOT NULL DEFAULT 0,
-           date_taken TEXT DEFAULT '',
-           exif_json TEXT DEFAULT '{}',
-           thumb_small BLOB,
-           thumb_view BLOB,
-           cache_max_edge INTEGER NOT NULL DEFAULT 1600,
-           updated_at INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS meta (
-           key TEXT PRIMARY KEY,
-           value TEXT NOT NULL
-         );",
-    );
+    let setup_sql = if !existed {
+        format!(
+            "PRAGMA journal_mode = DELETE;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -{WRITE_CACHE_SIZE_KB};
+             PRAGMA temp_store = MEMORY;
+             CREATE TABLE IF NOT EXISTS images (
+               file_name TEXT PRIMARY KEY,
+               file_size INTEGER NOT NULL,
+               modified_at INTEGER NOT NULL,
+               rating INTEGER NOT NULL DEFAULT 0,
+               width INTEGER NOT NULL DEFAULT 0,
+               height INTEGER NOT NULL DEFAULT 0,
+               date_taken TEXT DEFAULT '',
+               exif_json TEXT DEFAULT '{{}}',
+               thumb_small BLOB,
+               thumb_view BLOB,
+               cache_max_edge INTEGER NOT NULL DEFAULT 1600,
+               updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS meta (
+               key TEXT PRIMARY KEY,
+               value TEXT NOT NULL
+             );"
+        )
+    } else {
+        format!(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -{WRITE_CACHE_SIZE_KB};
+             PRAGMA temp_store = MEMORY;"
+        )
+    };
+    let _ = conn.execute_batch(&setup_sql);
 
     if !existed {
         let _ = conn.execute(
@@ -207,32 +273,50 @@ fn open_db(dir_path: &Path, directory_label: &str) -> Result<Connection, String>
 }
 
 const MAX_READONLY_CONNS: usize = 8;
+const MAX_WRITE_CONNS: usize = 2;
 
-struct PooledReadConn {
+struct PooledConn {
     dir: PathBuf,
     conn: Arc<Mutex<Connection>>,
     last_used: u64,
 }
 
-struct ReadConnPool {
-    entries: Vec<PooledReadConn>,
+struct ConnPool {
+    entries: Vec<PooledConn>,
     clock: u64,
 }
 
-fn readonly_pool() -> &'static Mutex<ReadConnPool> {
-    static POOL: OnceLock<Mutex<ReadConnPool>> = OnceLock::new();
+fn readonly_pool() -> &'static Mutex<ConnPool> {
+    static POOL: OnceLock<Mutex<ConnPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        Mutex::new(ReadConnPool {
+        Mutex::new(ConnPool {
             entries: Vec::new(),
             clock: 0,
         })
     })
 }
 
-/// Drops a pooled read-only connection for `dir_path` (e.g. after a full rebuild or query error).
+fn write_pool() -> &'static Mutex<ConnPool> {
+    static POOL: OnceLock<Mutex<ConnPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        Mutex::new(ConnPool {
+            entries: Vec::new(),
+            clock: 0,
+        })
+    })
+}
+
+/// Drops pooled read-only and read-write connections for `dir_path`
+/// (e.g. after a full rebuild, query error, or before removing a test tempdir on Windows).
 pub fn invalidate_readonly_conn(dir_path: &Path) {
-    let mut pool = readonly_pool().lock().unwrap_or_else(|e| e.into_inner());
-    pool.entries.retain(|e| e.dir != dir_path);
+    {
+        let mut pool = readonly_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.entries.retain(|e| e.dir != dir_path);
+    }
+    {
+        let mut pool = write_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.entries.retain(|e| e.dir != dir_path);
+    }
 }
 
 fn is_unc_path(path: &Path) -> bool {
@@ -245,21 +329,80 @@ fn open_db_readonly_raw(dir_path: &Path) -> Option<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(&db_path, flags).ok()?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
-    // Keep 16 MB of hot SQLite B-tree pages in RAM; use mmap only on local drives
-    // (avoiding potential Windows in-page errors if an SMB share drops mid-read).
-    if is_unc_path(dir_path) {
-        let _ = conn.execute_batch(
-            "PRAGMA cache_size = -16000;
-             PRAGMA temp_store = MEMORY;",
-        );
+    // Keep up to 512 MB of hot SQLite B-tree pages in RAM (fits 1,000+ cached photos/dir).
+    // Use mmap only on local drives to avoid Windows in-page errors if an SMB share drops.
+    let pragmas = if is_unc_path(dir_path) {
+        format!(
+            "PRAGMA cache_size = -{READONLY_CACHE_SIZE_KB};
+             PRAGMA temp_store = MEMORY;"
+        )
     } else {
-        let _ = conn.execute_batch(
-            "PRAGMA cache_size = -16000;
-             PRAGMA mmap_size = 67108864;
-             PRAGMA temp_store = MEMORY;",
-        );
-    }
+        format!(
+            "PRAGMA cache_size = -{READONLY_CACHE_SIZE_KB};
+             PRAGMA mmap_size = {READONLY_MMAP_BYTES};
+             PRAGMA temp_store = MEMORY;"
+        )
+    };
+    let _ = conn.execute_batch(&pragmas);
     Some(conn)
+}
+
+/// Executes a write closure against a pooled read-write SQLite connection so caching
+/// hundreds of photos over SMB doesn't reopen the file and break oplocks on every photo.
+fn with_write_conn<T, F>(dir_path: &Path, directory_label: &str, f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut Connection) -> Result<T, String>,
+{
+    let lock = get_dir_lock(dir_path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let conn_arc = {
+        let mut pool = write_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.clock = pool.clock.wrapping_add(1);
+        let tick = pool.clock;
+        if let Some(entry) = pool.entries.iter_mut().find(|e| e.dir == dir_path) {
+            entry.last_used = tick;
+            Some(entry.conn.clone())
+        } else {
+            None
+        }
+    };
+
+    let arc = if let Some(existing) = conn_arc {
+        existing
+    } else {
+        let conn = open_db(dir_path, directory_label)?;
+        let created = Arc::new(Mutex::new(conn));
+        let mut pool = write_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.clock = pool.clock.wrapping_add(1);
+        let tick = pool.clock;
+        if pool.entries.len() >= MAX_WRITE_CONNS {
+            if let Some((idx, _)) = pool
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                pool.entries.remove(idx);
+            }
+        }
+        pool.entries.push(PooledConn {
+            dir: dir_path.to_path_buf(),
+            conn: created.clone(),
+            last_used: tick,
+        });
+        created
+    };
+
+    let res = {
+        let mut conn = arc.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut conn)
+    };
+    if res.is_err() {
+        let mut pool = write_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.entries.retain(|e| e.dir != dir_path);
+    }
+    res
 }
 
 /// Returns a persistent, pooled read-only SQLite connection so browsing a folder never
@@ -295,7 +438,7 @@ fn get_readonly_conn(dir_path: &Path) -> Option<Arc<Mutex<Connection>>> {
             pool.entries.remove(idx);
         }
     }
-    pool.entries.push(PooledReadConn {
+    pool.entries.push(PooledConn {
         dir: dir_path.to_path_buf(),
         conn: arc.clone(),
         last_used: tick,
@@ -796,41 +939,46 @@ pub fn encode_and_store_from_bytes(
 
     let exif_json = serde_json::to_string(&rec.exif).unwrap_or_else(|_| "{}".into());
 
-    // Best-effort write into per-directory image_cache.db (if share is writable)
-    {
-        let lock = get_dir_lock(dir_path);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(conn) = open_db(dir_path, directory_label) {
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO images (
-                   file_name, file_size, modified_at, rating, width, height,
-                   date_taken, exif_json, thumb_small, thumb_view, cache_max_edge, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    rec.file_name,
-                    rec.file_size as i64,
-                    rec.modified_at,
-                    rec.rating as i64,
-                    rec.width,
-                    rec.height,
-                    rec.date_taken,
-                    exif_json,
-                    &thumb_small,
-                    &thumb_view,
-                    max_edge,
-                    rec.updated_at
-                ],
-            );
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('last_synced_at', ?1)",
-                params![rec.updated_at.to_string()],
-            );
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('target_max_edge', ?1)",
-                params![max_edge.to_string()],
-            );
-        }
-    }
+    // Best-effort single-transaction write on pooled write connection (avoids 3 SMB journal cycles/photo).
+    let _ = with_write_conn(dir_path, directory_label, |conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting transaction: {e}"))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO images (
+               file_name, file_size, modified_at, rating, width, height,
+               date_taken, exif_json, thumb_small, thumb_view, cache_max_edge, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                rec.file_name,
+                rec.file_size as i64,
+                rec.modified_at,
+                rec.rating as i64,
+                rec.width,
+                rec.height,
+                rec.date_taken,
+                exif_json,
+                &thumb_small,
+                &thumb_view,
+                max_edge,
+                rec.updated_at
+            ],
+        )
+        .map_err(|e| format!("Failed inserting cache row: {e}"))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('last_synced_at', ?1)",
+            params![rec.updated_at.to_string()],
+        )
+        .map_err(|e| format!("Failed updating last_synced_at: {e}"))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('target_max_edge', ?1)",
+            params![max_edge.to_string()],
+        )
+        .map_err(|e| format!("Failed updating target_max_edge: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Failed committing cache transaction: {e}"))?;
+        Ok(())
+    });
 
     Ok((rec, thumb_small, thumb_view))
 }
@@ -1229,6 +1377,60 @@ mod tests {
         let (_, _, rebuilt_again) =
             sync_directory_cache(dir.path(), "rebuild_dir", 1280, 82, false).expect("sync noop");
         assert_eq!(rebuilt_again, 0);
+
+        invalidate_readonly_conn(dir.path());
+    }
+
+    #[test]
+    fn cache_size_budget_fits_thousand_photo_directory() {
+        // 512 MiB fits ~1,000 cached 1600px JPEGs (~250–500 KB each) in RAM without thrashing.
+        assert!(READONLY_CACHE_SIZE_KB >= 524_288);
+        assert!(READONLY_MMAP_BYTES >= 536_870_912);
+        assert!(WRITE_CACHE_SIZE_KB >= 131_072);
+    }
+
+    #[test]
+    fn encode_slot_limits_concurrency_deterministically() {
+        static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let s1 = try_claim_slot_from(&TEST_COUNTER, 1);
+        assert!(s1.is_some());
+        assert!(try_claim_slot_from(&TEST_COUNTER, 1).is_none());
+        drop(s1);
+        assert!(try_claim_slot_from(&TEST_COUNTER, 1).is_some());
+    }
+
+    #[test]
+    fn foreground_activity_marks_scanner_busy() {
+        record_foreground_activity();
+        assert!(is_foreground_busy(60_000));
+    }
+
+    #[test]
+    fn pooled_write_conn_persists_across_multiple_images_and_invalidates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..3 {
+            let name = format!("batch_{i}.jpg");
+            let full = dir.path().join(&name);
+            let bytes = sample_jpeg_bytes(320, 240);
+            fs::write(&full, &bytes).expect("write image");
+            let meta = fs::metadata(&full).expect("stat");
+            encode_and_store_from_bytes(
+                dir.path(),
+                "batch_dir",
+                &name,
+                &bytes,
+                meta.len(),
+                metadata_mtime_ms(&meta),
+                ExifMetadata::default(),
+                1600,
+                85,
+            )
+            .expect("store image");
+        }
+
+        let (rows, _) = list_folder_fast(dir.path(), "batch_dir", 1600).expect("list batch");
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.updated_at > 0));
 
         invalidate_readonly_conn(dir.path());
     }

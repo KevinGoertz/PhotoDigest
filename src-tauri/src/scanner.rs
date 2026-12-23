@@ -8,8 +8,9 @@
 //   4. Stops automatically (thread exits cleanly) once 100% of the library is cached
 
 use crate::cache::{
-    encode_and_store_from_bytes, get_cached_fresh_map, list_image_entries_fast,
-    try_claim_cache_job,
+    encode_and_store_from_bytes, get_cached_fresh_map, is_foreground_busy,
+    list_image_entries_fast, record_foreground_activity, try_claim_cache_job,
+    try_claim_encode_slot,
 };
 use crate::commands::should_skip_dir_name;
 use crate::exif::read_exif_metadata_from_bytes;
@@ -287,6 +288,12 @@ fn run_scan_loop(state: Arc<Mutex<ScannerInner>>, generation: u64, cfg: ScanConf
             continue;
         }
 
+        // Always yield CPU and SMB bandwidth while the user is actively navigating.
+        if !pace_delay.is_zero() && is_foreground_busy(650) {
+            thread::sleep(Duration::from_millis(160));
+            continue;
+        }
+
         // Re-sort folders by proximity whenever the active folder/file changes.
         if focus_version != last_focus_version {
             sort_folders_by_proximity(&mut folders, &current_folder);
@@ -368,18 +375,23 @@ fn run_scan_loop(state: Arc<Mutex<ScannerInner>>, generation: u64, cfg: ScanConf
 
         update_progress(&state, generation, &summaries, total_folders, &rel, &file_name);
 
-        // Remove this entry from our local pending list so we never retry endlessly in a pass.
-        if let Some(list) = cached_file_cache.get_mut(&rel) {
-            list.retain(|e| e.0 != file_name);
-        }
-
-        // Skip if foreground viewer is already encoding this exact photo.
+        // Skip if foreground viewer is already encoding a photo or this exact file.
+        let Some(encode_slot) = try_claim_encode_slot() else {
+            thread::sleep(Duration::from_millis(80));
+            continue;
+        };
         let Some(guard) = try_claim_cache_job(&full_path) else {
+            drop(encode_slot);
             if let Some(s) = summaries.get_mut(&rel) {
                 s.cached = (s.cached + 1).min(s.total);
             }
             continue;
         };
+
+        // Remove this entry from our local pending list so we never retry endlessly in a pass.
+        if let Some(list) = cached_file_cache.get_mut(&rel) {
+            list.retain(|e| e.0 != file_name);
+        }
 
         let label = if rel.is_empty() { "/" } else { &rel };
         let ok = match fs::read(&full_path) {
@@ -401,6 +413,7 @@ fn run_scan_loop(state: Arc<Mutex<ScannerInner>>, generation: u64, cfg: ScanConf
             Err(_) => false,
         };
         drop(guard);
+        drop(encode_slot);
 
         if ok {
             if let Some(s) = summaries.get_mut(&rel) {
@@ -508,6 +521,7 @@ pub fn stop_background_scan() {
 }
 
 pub fn set_background_scan_focus(folder: String, file_name: Option<String>) {
+    record_foreground_activity();
     let normalized = normalize_rel_folder(&folder);
     let cleaned_file = file_name.filter(|s| !s.is_empty());
     let state = scanner_state();

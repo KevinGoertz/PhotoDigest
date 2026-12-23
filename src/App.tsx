@@ -623,14 +623,24 @@ export default function App() {
               <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
                 {photos.length} photo{photos.length === 1 ? '' : 's'}
               </span>
-              {dbSizeBytes > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums whitespace-nowrap shrink-0" title="Per-directory SQLite cache size">
-                    cache {formatFileSize(dbSizeBytes)}
-                  </span>
-                </>
-              )}
+              {dbSizeBytes > 0 && (() => {
+                const cachedFreshCount = photos.filter(
+                  (p) => p.updatedAt > 0 && p.cacheMaxEdge === config.viewMaxEdge
+                ).length;
+                const isPartial = photos.length > 0 && cachedFreshCount < photos.length;
+                return (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className="font-mono tabular-nums whitespace-nowrap shrink-0"
+                      title="Per-directory SQLite cache size and cached photo count at current resolution"
+                    >
+                      cache {formatFileSize(dbSizeBytes)}
+                      {isPartial ? ` (${cachedFreshCount}/${photos.length} cached)` : ''}
+                    </span>
+                  </>
+                );
+              })()}
             </>
           )}
         </div>
