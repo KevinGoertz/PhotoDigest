@@ -1,6 +1,7 @@
 import { AlertCircle, FolderOpen, Image as ImageIcon, RefreshCw } from 'lucide-react';
 import { formatFileSize } from '../api';
 import { CachedImageRecord, RatingFilter } from '../types';
+import { formatRatingFilterSummary } from '../ratings';
 import { PhotoImage } from './PhotoImage';
 import { StarRating } from './StarRating';
 
@@ -89,12 +90,17 @@ export function SnapshotGrid({
         </div>
         <h3 className="text-base font-semibold text-[var(--text-primary)] mb-1">
           {ratingFilter !== 'all' && totalInFolder > 0
-            ? 'No matching photos for this rating'
+            ? 'No matching photos for selected ratings'
             : 'This folder has no photos'}
         </h3>
         <p className="text-sm text-[var(--text-secondary)] max-w-sm">
           {ratingFilter !== 'all' && totalInFolder > 0
-            ? `Showing 0 of ${totalInFolder} images in ${folder || 'Library Root'}. Reset the rating filter to view all photos.`
+            ? `Showing 0 of ${totalInFolder} images in ${folder || 'Library Root'} matching ${formatRatingFilterSummary(
+                ratingFilter
+                  .split(',')
+                  .map((t) => (t === 'unrated' ? 0 : Number(t)))
+                  .filter((n) => Number.isFinite(n) && n >= 0 && n <= 5)
+              )}.`
             : 'Select another folder from the directory tree on the left, or place JPEG, PNG, or WebP files here.'}
         </p>
         {ratingFilter !== 'all' && totalInFolder > 0 && (

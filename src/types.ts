@@ -1,7 +1,7 @@
 export type DirectorySortOrder = 'name-asc' | 'name-desc' | 'date-desc' | 'date-asc';
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type ViewMode = 'grid' | 'viewer';
-export type RatingFilter = 'all' | 'unrated' | '1' | '2' | '3' | '4' | '5';
+export type RatingFilter = string;
 
 export interface AppConfig {
   libraryPath: string;
@@ -108,4 +108,18 @@ export interface PerfLogInfo {
   enabled: boolean;
   path: string;
   sizeBytes: number;
+}
+
+export interface BulkRateResult {
+  updatedCount: number;
+  failedCount: number;
+  rating: number;
+}
+
+export interface RenameResult {
+  scope: 'folder' | 'library';
+  targetPath: string;
+  stdout: string;
+  foldersReconciled: number;
+  rowsPruned: number;
 }

@@ -7,9 +7,10 @@
 use crate::cache::{
     encode_and_store_from_bytes, encode_resized_jpeg, file_mtime_ms, get_cached_thumbnail_and_meta,
     get_directory_cache_stats, list_folder_fast, list_image_files_on_disk,
-    lookup_cached_blob_fast, lookup_cached_thumbnail_and_meta, record_foreground_activity,
-    remove_cache_entry, sync_directory_cache, try_claim_cache_job, try_claim_encode_slot,
-    update_cache_rating, CachedImageRecord, DirectoryCacheStats, CACHE_DB_FILENAME,
+    lookup_cached_blob_fast, lookup_cached_thumbnail_and_meta, prune_missing_cache_entries,
+    record_foreground_activity, remove_cache_entry, sync_directory_cache, try_claim_cache_job,
+    try_claim_encode_slot, update_cache_rating, CachedImageRecord, DirectoryCacheStats,
+    CACHE_DB_FILENAME,
 };
 use crate::exif::{read_exif_metadata, read_exif_metadata_from_bytes, write_exif_rating, ExifMetadata};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -156,6 +157,24 @@ pub struct RestoreResponse {
 pub struct RebuildResponse {
     pub folders_rebuilt: usize,
     pub photos_rebuilt: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkRateResponse {
+    pub updated_count: usize,
+    pub failed_count: usize,
+    pub rating: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameResponse {
+    pub scope: String,
+    pub target_path: String,
+    pub stdout: String,
+    pub folders_reconciled: usize,
+    pub rows_pruned: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -589,17 +608,11 @@ pub async fn list_folder_photos(
         let (records, db_size_bytes) = list_folder_fast(&abs_dir, label, cfg.view_max_edge)?;
         let total_in_folder = records.len();
 
-        let photos: Vec<CachedImageRecord> = if rating == "unrated" {
-            records.into_iter().filter(|r| r.rating == 0).collect()
-        } else if let Ok(target) = rating.parse::<u8>() {
-            if (1..=5).contains(&target) {
-                records.into_iter().filter(|r| r.rating == target).collect()
-            } else {
-                records
-            }
-        } else {
-            records
-        };
+        let mask = parse_rating_filter(&rating);
+        let photos: Vec<CachedImageRecord> = records
+            .into_iter()
+            .filter(|r| matches_rating_filter(r.rating, mask))
+            .collect();
 
         Ok(FolderPhotosResponse {
             folder: rel,
@@ -1183,6 +1196,108 @@ pub async fn rate_photo(
     .map_err(|e| format!("Task failed: {e}"))?
 }
 
+/// Parses `"all"` (or `""`) into `None` (match all ratings), or a comma-separated list
+/// such as `"unrated,1,2"` into `Some(mask)` where `mask[r]` enables rating `r` (0..=5).
+pub(crate) fn parse_rating_filter(raw: &str) -> Option<[bool; 6]> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "all" {
+        return None;
+    }
+    let mut mask = [false; 6];
+    let mut any = false;
+    for token in trimmed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        if token == "all" {
+            return None;
+        } else if token == "unrated" || token == "0" {
+            mask[0] = true;
+            any = true;
+        } else if let Ok(n) = token.parse::<usize>() {
+            if (1..=5).contains(&n) {
+                mask[n] = true;
+                any = true;
+            }
+        }
+    }
+    if any {
+        if mask.iter().all(|&b| b) {
+            None
+        } else {
+            Some(mask)
+        }
+    } else {
+        Some([false; 6])
+    }
+}
+
+pub(crate) fn matches_rating_filter(rating: u8, mask: Option<[bool; 6]>) -> bool {
+    match mask {
+        None => true,
+        Some(m) => {
+            let idx = (rating as usize).min(5);
+            m[idx]
+        }
+    }
+}
+
+fn bulk_rate_photos_inner(
+    abs_dir: &Path,
+    label: &str,
+    rating_filter: &str,
+    rating: u8,
+    max_edge: u32,
+) -> Result<BulkRateResponse, String> {
+    let clamped = rating.min(5);
+    let mask = parse_rating_filter(rating_filter);
+    let (records, _) = list_folder_fast(abs_dir, label, max_edge)?;
+    let mut updated_count = 0usize;
+    let mut failed_count = 0usize;
+
+    for rec in records {
+        if !matches_rating_filter(rec.rating, mask) {
+            continue;
+        }
+        let abs_file = abs_dir.join(&rec.file_name);
+        if !abs_file.exists() {
+            failed_count += 1;
+            continue;
+        }
+        match write_exif_rating(&abs_file, clamped) {
+            Ok(updated_exif) => {
+                let _ = update_cache_rating(abs_dir, label, &rec.file_name, &updated_exif);
+                updated_count += 1;
+            }
+            Err(_) => {
+                failed_count += 1;
+            }
+        }
+    }
+
+    Ok(BulkRateResponse {
+        updated_count,
+        failed_count,
+        rating: clamped,
+    })
+}
+
+#[tauri::command]
+pub async fn bulk_rate_photos(
+    folder: String,
+    rating_filter: String,
+    rating: u8,
+) -> Result<BulkRateResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let (abs_dir, rel) = resolve_safe_folder(Path::new(&cfg.library_path), &folder)?;
+        if !abs_dir.exists() || !abs_dir.is_dir() {
+            return Err(format!("Folder not found: {folder}"));
+        }
+        let label = if rel.is_empty() { "/" } else { &rel };
+        bulk_rate_photos_inner(&abs_dir, label, &rating_filter, rating, cfg.view_max_edge)
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
+}
+
 #[tauri::command]
 pub async fn delete_photo(folder: String, file_name: String) -> Result<DeleteResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1573,25 +1688,128 @@ pub async fn get_repo_info() -> Result<Vec<RepoFileInfo>, String> {
     ])
 }
 
+fn reconcile_cache_after_rename(
+    dir: &Path,
+    rel: &str,
+    recursive: bool,
+    folders_reconciled: &mut usize,
+    rows_pruned: &mut usize,
+) {
+    let label = if rel.is_empty() { "/" } else { rel };
+    if dir.join(CACHE_DB_FILENAME).exists() {
+        *folders_reconciled += 1;
+        if let Ok(pruned) = prune_missing_cache_entries(dir, label) {
+            *rows_pruned += pruned;
+        }
+    }
+    if !recursive {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if should_skip_dir_name(name) {
+                continue;
+            }
+            let child_rel = if rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel}/{name}")
+            };
+            reconcile_cache_after_rename(
+                &entry.path(),
+                &child_rel,
+                true,
+                folders_reconciled,
+                rows_pruned,
+            );
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn run_python_bulk_rename(
-    script_path: String,
-    target_folder: String,
-) -> Result<String, String> {
+    scope: String,
+    folder: Option<String>,
+) -> Result<RenameResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        if script_path.trim().is_empty() {
-            return Err("No Python bulk-rename script path configured in Settings.".into());
+        let cfg = load_config_inner();
+        let script_str = cfg.python_rename_script_path.trim();
+        if script_str.is_empty() {
+            return Err("No Python bulk-rename script path configured yet. Set it in Settings or inside the Rename dialog.".into());
         }
-        let output = Command::new("python")
-            .arg(&script_path)
-            .arg(&target_folder)
-            .output()
-            .map_err(|e| format!("Failed to launch python script: {e}"))?;
+        let script_path = Path::new(script_str);
+        if !script_path.exists() || !script_path.is_file() {
+            return Err(format!("Python script not found: {script_str}"));
+        }
+        let is_py = script_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("py"))
+            .unwrap_or(false);
+        if !is_py {
+            return Err("Configured bulk-rename script must be a .py file.".into());
+        }
+
+        let lib_root = Path::new(&cfg.library_path);
+        let is_library_scope = scope == "library";
+        let (target_dir, rel) = if is_library_scope {
+            (lib_root.to_path_buf(), String::new())
+        } else {
+            resolve_safe_folder(lib_root, folder.as_deref().unwrap_or(""))?
+        };
+        if !target_dir.exists() || !target_dir.is_dir() {
+            return Err(format!("Target directory not found: {}", target_dir.display()));
+        }
+
+        let target_arg = target_dir.to_string_lossy().to_string();
+        let output = match Command::new("python").arg(script_path).arg(&target_arg).output() {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Command::new("py")
+                .arg(script_path)
+                .arg(&target_arg)
+                .output()
+                .map_err(|e| format!("Failed to launch Python (tried 'python' and 'py'): {e}"))?,
+            Err(err) => return Err(format!("Failed to launch Python script: {err}")),
+        };
 
         if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).to_string());
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(if detail.is_empty() {
+                format!("Rename script exited with status {}", output.status)
+            } else {
+                detail
+            });
         }
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+
+        let mut folders_reconciled = 0usize;
+        let mut rows_pruned = 0usize;
+        reconcile_cache_after_rename(
+            &target_dir,
+            &rel,
+            is_library_scope,
+            &mut folders_reconciled,
+            &mut rows_pruned,
+        );
+
+        Ok(RenameResponse {
+            scope: if is_library_scope { "library".into() } else { "folder".into() },
+            target_path: target_arg,
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            folders_reconciled,
+            rows_pruned,
+        })
     })
     .await
     .map_err(|e| format!("Task failed: {e}"))?
@@ -1812,5 +2030,80 @@ mod tests {
         assert_eq!(count_with_sub, 2);
         assert!(has_db_2);
         assert!(has_children_with_sub);
+    }
+
+    #[test]
+    fn rating_filter_supports_multi_select_and_all() {
+        assert_eq!(parse_rating_filter(""), None);
+        assert_eq!(parse_rating_filter("all"), None);
+        assert_eq!(parse_rating_filter("unrated,1,2,3,4,5"), None);
+
+        let m_12 = parse_rating_filter("1,2");
+        assert!(!matches_rating_filter(0, m_12));
+        assert!(matches_rating_filter(1, m_12));
+        assert!(matches_rating_filter(2, m_12));
+        assert!(!matches_rating_filter(3, m_12));
+
+        let m_unrated_5 = parse_rating_filter("unrated, 5");
+        assert!(matches_rating_filter(0, m_unrated_5));
+        assert!(!matches_rating_filter(1, m_unrated_5));
+        assert!(matches_rating_filter(5, m_unrated_5));
+
+        let m_bad = parse_rating_filter("invalid");
+        assert!(!matches_rating_filter(0, m_bad));
+        assert!(!matches_rating_filter(5, m_bad));
+    }
+
+    #[test]
+    fn bulk_rate_updates_only_matching_photos_and_prune_removes_renamed_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path();
+
+        let make_jpg = |name: &str, rating: u8| {
+            let img = image::RgbImage::from_pixel(120, 80, image::Rgb([50, 100, 150]));
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut cursor, image::ImageFormat::Jpeg)
+                .expect("encode jpeg");
+            let bytes = cursor.into_inner();
+            let path = folder.join(name);
+            fs::write(&path, &bytes).expect("write jpeg");
+            let meta = fs::metadata(&path).expect("stat");
+            let fsize = meta.len();
+            let mtime = file_mtime_ms(&path);
+            let mut exif = ExifMetadata::default();
+            exif.rating = rating;
+            encode_and_store_from_bytes(folder, "Test", name, &bytes, fsize, mtime, exif, 1600, 80)
+                .expect("cache jpeg");
+            if rating > 0 {
+                write_exif_rating(&path, rating).expect("write initial rating");
+                let _ = update_cache_rating(
+                    folder,
+                    "Test",
+                    name,
+                    &read_exif_metadata(&path),
+                );
+            }
+        };
+
+        make_jpg("one.jpg", 0);
+        make_jpg("two.jpg", 1);
+        make_jpg("three.jpg", 4);
+
+        let res = bulk_rate_photos_inner(folder, "Test", "unrated,1", 2, 1600).expect("bulk rate");
+        assert_eq!(res.updated_count, 2);
+        assert_eq!(res.failed_count, 0);
+        assert_eq!(res.rating, 2);
+
+        assert_eq!(read_exif_metadata(&folder.join("one.jpg")).rating, 2);
+        assert_eq!(read_exif_metadata(&folder.join("two.jpg")).rating, 2);
+        assert_eq!(read_exif_metadata(&folder.join("three.jpg")).rating, 4);
+
+        // Simulate a rename removing "one.jpg" -> prune_missing_cache_entries cleans it up
+        fs::rename(folder.join("one.jpg"), folder.join("one_renamed.jpg")).expect("rename");
+        let pruned = prune_missing_cache_entries(folder, "Test").expect("prune");
+        assert_eq!(pruned, 1);
+
+        crate::cache::invalidate_readonly_conn(folder);
     }
 }

@@ -1,6 +1,7 @@
 import {
   AppConfig,
   BackgroundScanStatus,
+  BulkRateResult,
   CachedImageRecord,
   DirectoryCacheStats,
   DirectoryNode,
@@ -9,6 +10,7 @@ import {
   PerfLogInfo,
   RatingFilter,
   RecycleBinEntry,
+  RenameResult,
   RepoFileInfo,
   UndoAction,
 } from './types';
@@ -383,6 +385,26 @@ export const api = {
     return requestJson('/api/photo/rate', {
       method: 'POST',
       body: JSON.stringify({ folder, fileName, rating }),
+    });
+  },
+
+  bulkRatePhotos(folder: string, ratingFilter: RatingFilter, rating: number): Promise<BulkRateResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke('bulk_rate_photos', { folder, ratingFilter, rating });
+    }
+    return requestJson('/api/folder/bulk-rate', {
+      method: 'POST',
+      body: JSON.stringify({ folder, ratingFilter, rating }),
+    });
+  },
+
+  runBulkRename(scope: 'folder' | 'library', folder?: string): Promise<RenameResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke('run_python_bulk_rename', { scope, folder: folder ?? null });
+    }
+    return requestJson('/api/rename', {
+      method: 'POST',
+      body: JSON.stringify({ scope, folder: folder ?? '' }),
     });
   },
 

@@ -1,4 +1,5 @@
 import { Star } from 'lucide-react';
+import { getRatingTooltip } from '../ratings';
 
 interface StarRatingProps {
   value: number;
@@ -22,6 +23,7 @@ export function StarRating({
       className="inline-flex items-center gap-0.5 shrink-0"
       role={interactive ? 'group' : 'img'}
       aria-label={`Rating: ${value} out of 5 stars`}
+      title={!interactive ? getRatingTooltip(value) : undefined}
     >
       {[1, 2, 3, 4, 5].map((star) => {
         const filled = star <= value;
@@ -49,7 +51,7 @@ export function StarRating({
               e.stopPropagation();
               onChange?.(star);
             }}
-            title={`Set rating to ${star} star${star === 1 ? '' : 's'} (key ${star})`}
+            title={getRatingTooltip(star, { includeShortcut: true })}
             className="p-0.5 rounded transition-transform duration-100 hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           >
             <Star

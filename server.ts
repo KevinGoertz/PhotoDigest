@@ -10,6 +10,7 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import {
   DirectorySortOrder,
+  bulkRatePhotos,
   deletePhotoToRecycleBin,
   deleteRecycleBinItemPermanently,
   emptyRecycleBin,
@@ -27,6 +28,7 @@ import {
   ratePhoto,
   rebuildCache,
   restoreFromRecycleBin,
+  runPythonBulkRename,
   saveConfig,
   undoLastAction,
 } from './server/library.ts';
@@ -122,6 +124,37 @@ async function startServer(): Promise<void> {
         return;
       }
       const result = await ratePhoto(typeof folder === 'string' ? folder : '', fileName, rating);
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  // Bulk-rate all photos in a directory matching the active rating filter
+  app.post('/api/folder/bulk-rate', async (req: Request, res: Response) => {
+    try {
+      const { folder, ratingFilter, rating } = req.body ?? {};
+      if (typeof rating !== 'number' || !Number.isFinite(rating)) {
+        res.status(400).json({ error: 'Numeric rating (0-5) is required' });
+        return;
+      }
+      const result = await bulkRatePhotos(
+        typeof folder === 'string' ? folder : '',
+        typeof ratingFilter === 'string' ? ratingFilter : 'all',
+        rating
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  // Run configured Python bulk-rename script against current folder or entire library
+  app.post('/api/rename', async (req: Request, res: Response) => {
+    try {
+      const { scope, folder } = req.body ?? {};
+      const normScope = scope === 'library' ? 'library' : 'folder';
+      const result = await runPythonBulkRename(normScope, typeof folder === 'string' ? folder : '');
       res.json(result);
     } catch (err) {
       sendError(res, err, 400);

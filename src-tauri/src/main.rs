@@ -31,6 +31,7 @@ fn main() {
             commands::get_photo_data_url,
             commands::get_photo_thumb_and_meta,
             commands::rate_photo,
+            commands::bulk_rate_photos,
             commands::delete_photo,
             commands::undo_last_action,
             commands::get_undo_history,

@@ -1140,6 +1140,52 @@ pub fn remove_cache_entry(dir_path: &Path, directory_label: &str, file_name: &st
     Ok(())
 }
 
+/// Removes cache rows whose files no longer exist on disk (e.g., after a bulk rename script).
+/// Fast single-pass reconciliation with zero image decoding over SMB.
+pub fn prune_missing_cache_entries(dir_path: &Path, directory_label: &str) -> Result<usize, String> {
+    let db_path = dir_path.join(CACHE_DB_FILENAME);
+    if !db_path.exists() {
+        return Ok(0);
+    }
+    let disk_set: HashSet<String> = list_image_files_on_disk(dir_path).into_iter().collect();
+    let pruned = with_write_conn(dir_path, directory_label, |conn| {
+        let mut stale = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT file_name FROM images")
+                .map_err(|e| format!("Query failed: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("Query map failed: {e}"))?;
+            for name in rows.flatten() {
+                if !disk_set.contains(&name) {
+                    stale.push(name);
+                }
+            }
+        }
+        if stale.is_empty() {
+            return Ok(0usize);
+        }
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Failed starting prune transaction: {e}"))?;
+        for name in &stale {
+            let _ = tx.execute("DELETE FROM images WHERE file_name = ?1", params![name]);
+        }
+        let _ = tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('last_synced_at', ?1)",
+            params![now_ms().to_string()],
+        );
+        tx.commit()
+            .map_err(|e| format!("Failed committing prune transaction: {e}"))?;
+        Ok(stale.len())
+    })?;
+    if pruned > 0 {
+        invalidate_readonly_conn(dir_path);
+    }
+    Ok(pruned)
+}
+
 pub fn get_directory_cache_stats(
     dir_path: &Path,
     directory_label: &str,

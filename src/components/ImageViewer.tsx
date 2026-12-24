@@ -11,6 +11,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { api, formatDateShort, formatFileSize, isTauriRuntime } from '../api';
 import { CachedImageRecord } from '../types';
+import { getRatingTooltip } from '../ratings';
 import { StarRating } from './StarRating';
 
 interface ImageViewerProps {
@@ -352,7 +353,7 @@ export function ImageViewer({
                 <button
                   type="button"
                   onClick={() => onRate(0)}
-                  title="Clear rating (key 0)"
+                  title={getRatingTooltip(0, { includeShortcut: true })}
                   className="ml-1 text-[11px] text-neutral-400 hover:text-neutral-200 px-1 py-0.5 rounded transition-colors whitespace-nowrap"
                 >
                   Clear

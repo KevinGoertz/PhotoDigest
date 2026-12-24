@@ -1,4 +1,5 @@
 import {
+  FilePenLine,
   Grid,
   Maximize2,
   Monitor,
@@ -6,17 +7,21 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Settings,
+  Star,
   Sun,
   Undo2,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, clearImageDataCache, formatFileSize } from './api';
+import { BulkRateModal } from './components/BulkRateModal';
 import { DirectoryTree } from './components/DirectoryTree';
 import { ImageViewer } from './components/ImageViewer';
 import { RecycleBinView } from './components/RecycleBinView';
+import { RenameModal } from './components/RenameModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SnapshotGrid } from './components/SnapshotGrid';
 import { useTheme } from './hooks/useTheme';
+import { RATING_GUIDES, getRatingFilterTooltip, serializeRatingFilter } from './ratings';
 import {
   AppConfig,
   BackgroundScanStatus,
@@ -71,7 +76,8 @@ export default function App() {
   const [selectedFolder, setSelectedFolder] = useState<string>('');
   const [isRecycleBinSelected, setIsRecycleBinSelected] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
-  const [ratingFilter, setRatingFilter] = useState<RatingFilter>('all');
+  const [selectedRatings, setSelectedRatings] = useState<number[]>([]);
+  const ratingFilter: RatingFilter = serializeRatingFilter(selectedRatings);
 
   const [photos, setPhotos] = useState<CachedImageRecord[]>([]);
   const [totalInFolder, setTotalInFolder] = useState(0);
@@ -87,6 +93,9 @@ export default function App() {
   const [undoCount, setUndoCount] = useState(0);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [bulkRateOpen, setBulkRateOpen] = useState(false);
+  const [bulkRateBusy, setBulkRateBusy] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
   const [scanStatus, setScanStatus] = useState<BackgroundScanStatus | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -397,15 +406,47 @@ export default function App() {
     [config, refreshTree, showToast]
   );
 
-  const handleFilterChange = useCallback(
-    (nextFilter: RatingFilter) => {
-      setRatingFilter(nextFilter);
+  const handleToggleRatingFilter = useCallback(
+    (value: number | 'all') => {
+      let nextSelected: number[];
+      if (value === 'all') {
+        nextSelected = [];
+      } else if (selectedRatings.includes(value)) {
+        nextSelected = selectedRatings.filter((r) => r !== value);
+      } else {
+        const candidate = [...selectedRatings, value].sort((a, b) => a - b);
+        nextSelected = candidate.length >= 6 ? [] : candidate;
+      }
+      const nextSerialized = serializeRatingFilter(nextSelected);
+      setSelectedRatings(nextSelected);
       setSelectedIndex(0);
       if (!isRecycleBinSelected) {
-        loadFolder(selectedFolder, nextFilter);
+        loadFolder(selectedFolder, nextSerialized);
       }
     },
-    [isRecycleBinSelected, selectedFolder, loadFolder]
+    [selectedRatings, isRecycleBinSelected, selectedFolder, loadFolder]
+  );
+
+  const handleBulkRateConfirm = useCallback(
+    async (targetRating: number) => {
+      setBulkRateBusy(true);
+      try {
+        const res = await api.bulkRatePhotos(selectedFolder, ratingFilter, targetRating);
+        setBulkRateOpen(false);
+        const label = RATING_GUIDES[res.rating]?.shortLabel ?? `${res.rating}★`;
+        showToast(
+          res.failedCount > 0
+            ? `Set ${label} on ${res.updatedCount} photos (${res.failedCount} failed)`
+            : `Set ${label} on ${res.updatedCount} photo${res.updatedCount === 1 ? '' : 's'}`
+        );
+        await loadFolder(selectedFolder, ratingFilter);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Bulk rating failed');
+      } finally {
+        setBulkRateBusy(false);
+      }
+    },
+    [selectedFolder, ratingFilter, loadFolder, showToast]
   );
 
   const handleRatePhoto = useCallback(
@@ -488,7 +529,7 @@ export default function App() {
       const targetFolder = res.folder ?? selectedFolder;
       setIsRecycleBinSelected(false);
       setSelectedFolder(targetFolder);
-      setRatingFilter('all');
+      setSelectedRatings([]);
       await refreshTree(config.dirSortOrder);
       await loadFolder(targetFolder, 'all', res.fileName);
 
@@ -523,7 +564,7 @@ export default function App() {
             setTotalInFolder(0);
             setDbSizeBytes(0);
             setIsRecycleBinSelected(false);
-            setRatingFilter('all');
+            setSelectedRatings([]);
             setSelectedIndex(0);
             setExpandedPaths(new Set(['']));
           }
@@ -553,8 +594,12 @@ export default function App() {
   // Global keyboard shortcuts for ultra-fast photo triage
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen) {
-        if (e.key === 'Escape') setSettingsOpen(false);
+      if (settingsOpen || bulkRateOpen || renameOpen) {
+        if (e.key === 'Escape') {
+          if (settingsOpen) setSettingsOpen(false);
+          if (bulkRateOpen && !bulkRateBusy) setBulkRateOpen(false);
+          if (renameOpen) setRenameOpen(false);
+        }
         return;
       }
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -637,6 +682,9 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     settingsOpen,
+    bulkRateOpen,
+    bulkRateBusy,
+    renameOpen,
     isRecycleBinSelected,
     photos,
     selectedIndex,
@@ -779,31 +827,71 @@ export default function App() {
             </div>
 
             {!isRecycleBinSelected && (
-              <div className="flex items-center gap-1 shrink-0" role="group" aria-label="Filter by star rating">
+              <div className="flex items-center gap-1 shrink-0" role="group" aria-label="Filter by star rating (multi-select)">
+                <button
+                  type="button"
+                  onClick={() => handleToggleRatingFilter('all')}
+                  aria-pressed={selectedRatings.length === 0}
+                  title="Show all photos regardless of rating"
+                  className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                    selectedRatings.length === 0
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'
+                  }`}
+                >
+                  All
+                </button>
                 {(
                   [
-                    { id: 'all', label: 'All' },
-                    { id: 'unrated', label: 'Unrated' },
-                    { id: '1', label: '1★' },
-                    { id: '2', label: '2★' },
-                    { id: '3', label: '3★' },
-                    { id: '4', label: '4★' },
-                    { id: '5', label: '5★' },
+                    { val: 0, label: 'Unrated' },
+                    { val: 1, label: '1★' },
+                    { val: 2, label: '2★' },
+                    { val: 3, label: '3★' },
+                    { val: 4, label: '4★' },
+                    { val: 5, label: '5★' },
                   ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handleFilterChange(item.id)}
-                    className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 tabular-nums ${
-                      ratingFilter === item.id
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
+                ).map((item) => {
+                  const active = selectedRatings.includes(item.val);
+                  return (
+                    <button
+                      key={item.val}
+                      type="button"
+                      onClick={() => handleToggleRatingFilter(item.val)}
+                      aria-pressed={active}
+                      title={getRatingFilterTooltip(item.val)}
+                      className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                        active
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+
+                <div className="w-px h-4 bg-[var(--border-hairline)] mx-1.5" aria-hidden="true" />
+
+                <button
+                  type="button"
+                  disabled={photos.length === 0}
+                  onClick={() => setBulkRateOpen(true)}
+                  title="Set the same star rating on all photos in this folder matching the current filter"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Star className="w-3 h-3" />
+                  Rate All…
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRenameOpen(true)}
+                  title="Run your Python bulk-rename script on the current folder or entire library"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FilePenLine className="w-3 h-3" />
+                  Rename…
+                </button>
               </div>
             )}
 
@@ -902,7 +990,7 @@ export default function App() {
                 }}
                 onRatePhoto={(idx, r) => handleRatePhoto(idx, r, false)}
                 onPhotoMetaLoaded={handlePhotoMetaLoaded}
-                onClearFilter={() => handleFilterChange('all')}
+                onClearFilter={() => handleToggleRatingFilter('all')}
                 onRetry={() => loadFolder(selectedFolder, ratingFilter)}
               />
             </div>
@@ -941,6 +1029,40 @@ export default function App() {
           refreshTree(config.dirSortOrder);
           handleStartScan();
           showToast('Disk cache rebuilt');
+        }}
+      />
+
+      {/* Bulk Rate Modal */}
+      <BulkRateModal
+        open={bulkRateOpen}
+        folder={selectedFolder}
+        selectedRatings={selectedRatings}
+        matchedCount={photos.length}
+        busy={bulkRateBusy}
+        onClose={() => setBulkRateOpen(false)}
+        onConfirm={handleBulkRateConfirm}
+      />
+
+      {/* Rename Photos Modal */}
+      <RenameModal
+        open={renameOpen}
+        config={config}
+        currentFolder={selectedFolder}
+        onClose={() => setRenameOpen(false)}
+        onSaveScriptPath={async (scriptPath) => {
+          const saved = await api.saveConfig({ ...config, pythonRenameScriptPath: scriptPath });
+          setConfig(saved);
+        }}
+        onRenameComplete={(res) => {
+          clearImageDataCache();
+          setCacheVersion((v) => v + 1);
+          void refreshTree(config.dirSortOrder);
+          if (!isRecycleBinSelected) {
+            void loadFolder(selectedFolder, ratingFilter);
+          }
+          showToast(
+            `Renamed ${res.scope === 'library' ? 'library' : 'folder'} · reconciled ${res.foldersReconciled} folder${res.foldersReconciled === 1 ? '' : 's'}`
+          );
         }}
       />
     </div>

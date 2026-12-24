@@ -8,8 +8,10 @@
  *   - Persistent configuration & LIFO undo stack
  */
 
+import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { promisify } from 'util';
 import sharp from 'sharp';
 import {
   CACHE_DB_FILENAME,
@@ -23,6 +25,8 @@ import {
   updateCacheRating,
 } from './cache.ts';
 import { ExifMetadata, readExifMetadata, writeExifMetadata } from './exif.ts';
+
+const execFileAsync = promisify(execFile);
 
 export type DirectorySortOrder = 'name-asc' | 'name-desc' | 'date-desc' | 'date-asc';
 
@@ -503,6 +507,22 @@ export function getDirectoryTree(sortOverride?: DirectorySortOrder): {
   };
 }
 
+function parseRatingFilter(raw: string): Set<number> | null {
+  const cleaned = String(raw || '').trim().toLowerCase();
+  if (!cleaned || cleaned === 'all') return null;
+  const set = new Set<number>();
+  for (const token of cleaned.split(',').map((t) => t.trim()).filter(Boolean)) {
+    if (token === 'all') return null;
+    if (token === 'unrated' || token === '0') {
+      set.add(0);
+    } else if (/^[1-5]$/.test(token)) {
+      set.add(Number(token));
+    }
+  }
+  if (set.size === 6) return null;
+  return set;
+}
+
 export async function getFolderPhotos(
   relativeFolder: string,
   ratingFilter: string = 'all'
@@ -527,13 +547,8 @@ export async function getFolderPhotos(
     cfg.thumbQuality
   );
 
-  let filtered = records;
-  if (ratingFilter === 'unrated') {
-    filtered = records.filter((r) => r.rating === 0);
-  } else if (/^[1-5]$/.test(ratingFilter)) {
-    const target = Number(ratingFilter);
-    filtered = records.filter((r) => r.rating === target);
-  }
+  const filterSet = parseRatingFilter(ratingFilter);
+  const filtered = filterSet === null ? records : records.filter((r) => filterSet.has(r.rating));
 
   return {
     folder: relPosix,
@@ -604,6 +619,114 @@ export async function ratePhoto(
     exif: updated,
     previousRating: before.rating,
     undoAction,
+  };
+}
+
+export async function bulkRatePhotos(
+  relativeFolder: string,
+  ratingFilter: string,
+  rating: number
+): Promise<{ updatedCount: number; failedCount: number; rating: number }> {
+  const cfg = loadConfig();
+  const { absPath, relPosix } = resolveSafeFolder(cfg.libraryPath, relativeFolder);
+  if (!fs.existsSync(absPath) || !fs.statSync(absPath).isDirectory()) {
+    throw new Error(`Folder not found: ${relativeFolder}`);
+  }
+  const clamped = Math.max(0, Math.min(5, Math.round(rating)));
+  const filterSet = parseRatingFilter(ratingFilter);
+  const { records } = await syncDirectoryCache(absPath, relPosix || '/', cfg.viewMaxEdge, cfg.thumbQuality);
+
+  let updatedCount = 0;
+  let failedCount = 0;
+  for (const rec of records) {
+    if (filterSet !== null && !filterSet.has(rec.rating)) continue;
+    const absFile = path.join(absPath, rec.fileName);
+    try {
+      const updated = writeExifMetadata(absFile, clamped);
+      await updateCacheRating(absPath, relPosix || '/', rec.fileName, updated);
+      updatedCount++;
+    } catch {
+      failedCount++;
+    }
+  }
+  return { updatedCount, failedCount, rating: clamped };
+}
+
+export async function runPythonBulkRename(
+  scope: 'folder' | 'library',
+  relativeFolder: string = ''
+): Promise<{
+  scope: 'folder' | 'library';
+  targetPath: string;
+  stdout: string;
+  foldersReconciled: number;
+  rowsPruned: number;
+}> {
+  const cfg = loadConfig();
+  const scriptPath = cfg.pythonRenameScriptPath.trim();
+  if (!scriptPath) {
+    throw new Error('No Python bulk-rename script path configured yet. Set it inside the Rename dialog or Settings.');
+  }
+  const resolvedScript = path.resolve(scriptPath);
+  if (!fs.existsSync(resolvedScript) || !fs.statSync(resolvedScript).isFile()) {
+    throw new Error(`Python script not found: ${scriptPath}`);
+  }
+  if (path.extname(resolvedScript).toLowerCase() !== '.py') {
+    throw new Error('Configured bulk-rename script must be a .py file.');
+  }
+
+  const isLibrary = scope === 'library';
+  const { absPath: targetDir, relPosix } = isLibrary
+    ? { absPath: cfg.libraryPath, relPosix: '' }
+    : resolveSafeFolder(cfg.libraryPath, relativeFolder);
+
+  if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+    throw new Error(`Target directory not found: ${targetDir}`);
+  }
+
+  let stdout = '';
+  let lastErr: unknown = null;
+  for (const bin of ['python3', 'python', 'py']) {
+    try {
+      const res = await execFileAsync(bin, [resolvedScript, targetDir], { timeout: 300_000 });
+      stdout = res.stdout || '';
+      lastErr = null;
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        lastErr = err;
+        continue;
+      }
+      const stderr = (err as { stderr?: string })?.stderr?.trim();
+      throw new Error(stderr || (err instanceof Error ? err.message : 'Rename script failed'));
+    }
+  }
+  if (lastErr) {
+    throw new Error('Python interpreter not found (tried python3, python, and py).');
+  }
+
+  let foldersReconciled = 0;
+  const reconcile = async (absDir: string, rel: string): Promise<void> => {
+    if (fs.existsSync(path.join(absDir, CACHE_DB_FILENAME))) {
+      foldersReconciled++;
+      await syncDirectoryCache(absDir, rel || '/', cfg.viewMaxEdge, cfg.thumbQuality);
+    }
+    if (!isLibrary) return;
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === RECYCLE_BIN_DIR) continue;
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      await reconcile(path.join(absDir, entry.name), childRel);
+    }
+  };
+  await reconcile(targetDir, relPosix);
+
+  return {
+    scope: isLibrary ? 'library' : 'folder',
+    targetPath: targetDir,
+    stdout,
+    foldersReconciled,
+    rowsPruned: 0,
   };
 }
 
