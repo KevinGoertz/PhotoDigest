@@ -6,6 +6,7 @@ import {
   BackgroundScanStatus,
   DirectoryCacheStats,
   DirectorySortOrder,
+  PerfLogInfo,
   RepoFileInfo,
   ThemePreference,
 } from '../types';
@@ -68,6 +69,8 @@ export function SettingsModal({
   const [rebuilding, setRebuilding] = useState(false);
   const [repoFiles, setRepoFiles] = useState<RepoFileInfo[]>([]);
   const [activeRepoFile, setActiveRepoFile] = useState<string>('LICENSE');
+  const [perfLogInfo, setPerfLogInfo] = useState<PerfLogInfo | null>(null);
+  const [clearingLog, setClearingLog] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -78,7 +81,12 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!open) return;
-    if (tab === 'cache') {
+    if (tab === 'general' && isTauriRuntime()) {
+      api
+        .getPerfLogInfo()
+        .then((info) => setPerfLogInfo(info))
+        .catch(() => {});
+    } else if (tab === 'cache') {
       setCacheLoading(true);
       api
         .getCacheStats(currentFolder)
@@ -327,6 +335,58 @@ export function SettingsModal({
                   </div>
                 </div>
               </div>
+
+              {isTauriRuntime() && (
+                <div className="pt-4 border-t border-[var(--border-hairline)] space-y-2.5">
+                  <div className="flex items-center justify-between gap-4">
+                    <label htmlFor="perf-log-toggle" className="flex items-center gap-2.5 cursor-pointer select-none">
+                      <input
+                        id="perf-log-toggle"
+                        type="checkbox"
+                        checked={Boolean(draft.perfLogEnabled)}
+                        onChange={(e) => setDraft((d) => ({ ...d, perfLogEnabled: e.target.checked }))}
+                        className="w-4 h-4 rounded accent-[var(--accent)]"
+                      />
+                      <span className="text-sm font-medium text-[var(--text-primary)]">
+                        Enable Performance Diagnostic Log
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={clearingLog || !perfLogInfo || perfLogInfo.sizeBytes === 0}
+                      onClick={async () => {
+                        setClearingLog(true);
+                        try {
+                          await api.clearPerfLog();
+                          const nextInfo = await api.getPerfLogInfo();
+                          setPerfLogInfo(nextInfo);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : 'Failed clearing performance log');
+                        } finally {
+                          setClearingLog(false);
+                        }
+                      }}
+                      className="px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 transition-colors whitespace-nowrap"
+                    >
+                      {clearingLog ? 'Clearing…' : 'Clear Log'}
+                    </button>
+                  </div>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    Disabled by default. Records folder open, tree expansion, image read, and background scan timings (rotates automatically at 5 MB).
+                    {perfLogInfo?.path && (
+                      <>
+                        {' '}Log file:{' '}
+                        <span className="font-mono text-[11px] text-[var(--text-secondary)] break-all">
+                          {perfLogInfo.path}
+                        </span>
+                        {perfLogInfo.sizeBytes > 0 && (
+                          <span className="font-mono tabular-nums"> ({formatFileSize(perfLogInfo.sizeBytes)})</span>
+                        )}
+                      </>
+                    )}
+                  </p>
+                </div>
+              )}
             </div>
           )}
 

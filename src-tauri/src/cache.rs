@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CACHE_DB_FILENAME: &str = "image_cache.db";
 const SMALL_THUMB_MAX_EDGE: u32 = 360;
@@ -221,6 +221,7 @@ pub fn list_image_files_on_disk(dir_path: &Path) -> Vec<String> {
 }
 
 fn open_db(dir_path: &Path, directory_label: &str) -> Result<Connection, String> {
+    let t0 = Instant::now();
     let db_path = dir_path.join(CACHE_DB_FILENAME);
     let existed = db_path.exists();
     let conn = Connection::open(&db_path).map_err(|e| format!("Failed opening cache DB: {e}"))?;
@@ -269,6 +270,15 @@ fn open_db(dir_path: &Path, directory_label: &str) -> Result<Connection, String>
             params![directory_label],
         );
     }
+    crate::perf_log::log_lazy("db.open_rw", || {
+        format!(
+            "dir={:?} existed={} unc={} ms={}",
+            dir_path,
+            existed,
+            is_unc_path(dir_path),
+            t0.elapsed().as_millis()
+        )
+    });
     Ok(conn)
 }
 
@@ -325,13 +335,15 @@ fn is_unc_path(path: &Path) -> bool {
 }
 
 fn open_db_readonly_raw(dir_path: &Path) -> Option<Connection> {
+    let t0 = Instant::now();
     let db_path = dir_path.join(CACHE_DB_FILENAME);
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(&db_path, flags).ok()?;
     let _ = conn.busy_timeout(Duration::from_secs(5));
     // Keep up to 512 MB of hot SQLite B-tree pages in RAM (fits 1,000+ cached photos/dir).
     // Use mmap only on local drives to avoid Windows in-page errors if an SMB share drops.
-    let pragmas = if is_unc_path(dir_path) {
+    let unc = is_unc_path(dir_path);
+    let pragmas = if unc {
         format!(
             "PRAGMA cache_size = -{READONLY_CACHE_SIZE_KB};
              PRAGMA temp_store = MEMORY;"
@@ -344,6 +356,9 @@ fn open_db_readonly_raw(dir_path: &Path) -> Option<Connection> {
         )
     };
     let _ = conn.execute_batch(&pragmas);
+    crate::perf_log::log_lazy("db.open_ro", || {
+        format!("dir={:?} unc={} ms={}", dir_path, unc, t0.elapsed().as_millis())
+    });
     Some(conn)
 }
 
@@ -482,15 +497,21 @@ pub fn encode_resized_jpeg(img: &DynamicImage, max_edge: u32, quality: u8) -> Re
 /// thumbnails, ratings, dimensions, and EXIF tags populate lazily as each visible card loads.
 pub fn list_folder_fast(
     dir_path: &Path,
-    _directory_label: &str,
+    directory_label: &str,
     target_max_edge: u32,
 ) -> Result<(Vec<CachedImageRecord>, u64), String> {
+    let t_total = Instant::now();
+    let t_dir = Instant::now();
     let disk_entries = list_image_entries_fast(dir_path);
+    let read_dir_ms = t_dir.elapsed().as_millis();
+
     let db_path = dir_path.join(CACHE_DB_FILENAME);
-
     let mut cached_map: HashMap<String, CachedImageRecord> = HashMap::new();
+    let t_stat = Instant::now();
     let db_size_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    let db_stat_ms = t_stat.elapsed().as_millis();
 
+    let t_sql = Instant::now();
     if let Some(conn_arc) = get_readonly_conn(dir_path) {
         let mut ok = false;
         if let Ok(conn) = conn_arc.lock() {
@@ -531,11 +552,16 @@ pub fn list_folder_fast(
             invalidate_readonly_conn(dir_path);
         }
     }
+    let sqlite_ms = t_sql.elapsed().as_millis();
 
     let mut records = Vec::with_capacity(disk_entries.len());
+    let mut cached_fresh_count = 0usize;
     for (file_name, fsize, mtime) in disk_entries {
         if let Some(existing) = cached_map.remove(&file_name) {
             if existing.file_size == fsize && existing.modified_at == mtime {
+                if existing.cache_max_edge == target_max_edge && existing.updated_at > 0 {
+                    cached_fresh_count += 1;
+                }
                 records.push(existing);
                 continue;
             }
@@ -559,6 +585,20 @@ pub fn list_folder_fast(
             updated_at: 0,
         });
     }
+
+    crate::perf_log::log_lazy("folder.open", || {
+        format!(
+            "folder={:?} files={} cached_fresh={} db_bytes={} read_dir_ms={} db_stat_ms={} sqlite_ms={} total_ms={}",
+            directory_label,
+            records.len(),
+            cached_fresh_count,
+            db_size_bytes,
+            read_dir_ms,
+            db_stat_ms,
+            sqlite_ms,
+            t_total.elapsed().as_millis()
+        )
+    });
 
     Ok((records, db_size_bytes))
 }
@@ -939,8 +979,9 @@ pub fn encode_and_store_from_bytes(
 
     let exif_json = serde_json::to_string(&rec.exif).unwrap_or_else(|_| "{}".into());
 
-    // Best-effort single-transaction write on pooled write connection (avoids 3 SMB journal cycles/photo).
-    let _ = with_write_conn(dir_path, directory_label, |conn| {
+    // Single-transaction write on pooled write connection (avoids 3 SMB journal cycles/photo).
+    // Propagate errors so the background scanner and diagnostic log see real write failures.
+    with_write_conn(dir_path, directory_label, |conn| {
         let tx = conn
             .transaction()
             .map_err(|e| format!("Failed starting transaction: {e}"))?;
@@ -978,7 +1019,7 @@ pub fn encode_and_store_from_bytes(
         tx.commit()
             .map_err(|e| format!("Failed committing cache transaction: {e}"))?;
         Ok(())
-    });
+    })?;
 
     Ok((rec, thumb_small, thumb_view))
 }

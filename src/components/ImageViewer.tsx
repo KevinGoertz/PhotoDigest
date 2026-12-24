@@ -98,6 +98,7 @@ export function ImageViewer({
       return;
     }
 
+    const loadStartMs = performance.now();
     const slowTimer = window.setTimeout(() => {
       if (!cancelled) setLoadingSlow(true);
     }, 180);
@@ -109,6 +110,13 @@ export function ImageViewer({
     const finalizeSuccess = () => {
       if (cancelled) return;
       window.clearTimeout(slowTimer);
+      const elapsedMs = Math.round(performance.now() - loadStartMs);
+      if (isTauri && elapsedMs >= 250) {
+        void api.logPerfEvent(
+          'ui.viewer_slow',
+          `status=ok folder=${JSON.stringify(folder)} file=${JSON.stringify(photoFileName)} uncached=${photoIsUncached} ms=${elapsedMs}`
+        );
+      }
       api.markImageUrlLoaded(targetUrl);
       setLoadedKey(targetKey);
       setDisplayed({ folder, key: targetKey, src: targetUrl, alt: photoFileName });
@@ -118,6 +126,13 @@ export function ImageViewer({
     const finalizeError = () => {
       if (cancelled) return;
       window.clearTimeout(slowTimer);
+      if (isTauri) {
+        const elapsedMs = Math.round(performance.now() - loadStartMs);
+        void api.logPerfEvent(
+          'ui.viewer_slow',
+          `status=error folder=${JSON.stringify(folder)} file=${JSON.stringify(photoFileName)} uncached=${photoIsUncached} ms=${elapsedMs}`
+        );
+      }
       setLoadingSlow(false);
       setLoadError('Unable to load image');
     };

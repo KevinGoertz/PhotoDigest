@@ -6,6 +6,7 @@
 mod cache;
 mod commands;
 mod exif;
+mod perf_log;
 mod scanner;
 
 fn main() {
@@ -46,6 +47,9 @@ fn main() {
             commands::pause_background_scan,
             commands::set_background_scan_focus,
             commands::get_background_scan_status,
+            commands::get_perf_log_info,
+            commands::clear_perf_log,
+            commands::log_perf_event,
         ])
         .run(tauri::generate_context!())
         .expect("error while running PhotoDigest");

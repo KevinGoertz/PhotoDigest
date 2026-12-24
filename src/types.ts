@@ -9,6 +9,7 @@ export interface AppConfig {
   thumbQuality: number;
   dirSortOrder: DirectorySortOrder;
   pythonRenameScriptPath: string;
+  perfLogEnabled?: boolean;
 }
 
 export interface ExifMetadata {
@@ -101,4 +102,10 @@ export interface BackgroundScanStatus {
   currentFile: string;
   percent: number;
   lastError?: string;
+}
+
+export interface PerfLogInfo {
+  enabled: boolean;
+  path: string;
+  sizeBytes: number;
 }

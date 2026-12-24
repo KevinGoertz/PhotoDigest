@@ -60,6 +60,7 @@ export default function App() {
     thumbQuality: 88,
     dirSortOrder: 'name-asc',
     pythonRenameScriptPath: '',
+    perfLogEnabled: false,
   });
   const [treeRoot, setTreeRoot] = useState<DirectoryNode | null>(null);
   const [recycleBinCount, setRecycleBinCount] = useState(0);
@@ -251,6 +252,62 @@ export default function App() {
       window.clearInterval(timer);
     };
   }, [settingsOpen, scanStatus?.state]);
+
+  // Silently refresh the active folder's cached metadata/DB size while background scanning runs
+  // (and once when it completes) so the header `(X/Y cached)` count climbs live without flicker.
+  const prevScanStateRef = useRef<BackgroundScanStatus['state'] | undefined>(undefined);
+  useEffect(() => {
+    const curState = scanStatus?.state;
+    const prevState = prevScanStateRef.current;
+    prevScanStateRef.current = curState;
+
+    if (isRecycleBinSelected || !initializedRef.current) return;
+    const justFinished = prevState === 'scanning' && curState === 'complete';
+    if (curState !== 'scanning' && !justFinished) return;
+
+    let active = true;
+    const silentRefresh = () => {
+      const targetFolder = selectedFolder;
+      const targetFilter = ratingFilter;
+      const reqId = folderReqIdRef.current;
+      api
+        .getFolderPhotos(targetFolder, targetFilter)
+        .then((res) => {
+          if (!active || reqId !== folderReqIdRef.current) return;
+          setDbSizeBytes((prev) => (prev === res.dbSizeBytes ? prev : res.dbSizeBytes));
+          setTotalInFolder((prev) => (prev === res.totalInFolder ? prev : res.totalInFolder));
+          setPhotos((prev) => {
+            if (prev.length !== res.photos.length) return res.photos;
+            let changed = false;
+            for (let i = 0; i < prev.length; i++) {
+              if (
+                prev[i].fileName !== res.photos[i].fileName ||
+                prev[i].updatedAt !== res.photos[i].updatedAt ||
+                prev[i].cacheMaxEdge !== res.photos[i].cacheMaxEdge
+              ) {
+                changed = true;
+                break;
+              }
+            }
+            return changed ? res.photos : prev;
+          });
+        })
+        .catch(() => {});
+    };
+
+    if (justFinished) {
+      silentRefresh();
+      return () => {
+        active = false;
+      };
+    }
+
+    const timer = window.setInterval(silentRefresh, 8000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [scanStatus?.state, isRecycleBinSelected, selectedFolder, ratingFilter]);
 
   const handleStartScan = useCallback(async () => {
     try {

@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -240,8 +240,16 @@ struct FolderScanSummary {
 }
 
 fn run_scan_loop(state: Arc<Mutex<ScannerInner>>, generation: u64, cfg: ScanConfig, pace_delay: Duration) {
+    let t_discover = Instant::now();
     let mut folders = discover_library_folders(&cfg.library_path);
     let total_folders = folders.len();
+    crate::perf_log::log_lazy("scan.discover", || {
+        format!(
+            "folders={} ms={}",
+            total_folders,
+            t_discover.elapsed().as_millis()
+        )
+    });
     let mut summaries: HashMap<String, FolderScanSummary> = HashMap::new();
     let mut failed: HashSet<(PathBuf, u64, i64)> = HashSet::new();
 
@@ -336,7 +344,18 @@ fn run_scan_loop(state: Arc<Mutex<ScannerInner>>, generation: u64, cfg: ScanConf
         let missing_entries = if let Some(list) = cached_file_cache.get(&rel) {
             list.clone()
         } else {
+            let t_inspect = Instant::now();
             let (total, cached, missing) = inspect_folder_cache(&abs_dir, cfg.max_edge, &failed);
+            crate::perf_log::log_lazy("scan.folder_inspect", || {
+                format!(
+                    "folder={:?} total={} cached={} missing={} ms={}",
+                    if rel.is_empty() { "/" } else { &rel },
+                    total,
+                    cached,
+                    missing.len(),
+                    t_inspect.elapsed().as_millis()
+                )
+            });
             let done = missing.is_empty();
             summaries.insert(rel.clone(), FolderScanSummary { total, cached, done });
             if done {
@@ -375,16 +394,14 @@ fn run_scan_loop(state: Arc<Mutex<ScannerInner>>, generation: u64, cfg: ScanConf
 
         update_progress(&state, generation, &summaries, total_folders, &rel, &file_name);
 
-        // Skip if foreground viewer is already encoding a photo or this exact file.
+        // Skip temporarily if foreground viewer is already encoding a photo or this exact file.
         let Some(encode_slot) = try_claim_encode_slot() else {
             thread::sleep(Duration::from_millis(80));
             continue;
         };
         let Some(guard) = try_claim_cache_job(&full_path) else {
             drop(encode_slot);
-            if let Some(s) = summaries.get_mut(&rel) {
-                s.cached = (s.cached + 1).min(s.total);
-            }
+            thread::sleep(Duration::from_millis(60));
             continue;
         };
 
@@ -394,10 +411,15 @@ fn run_scan_loop(state: Arc<Mutex<ScannerInner>>, generation: u64, cfg: ScanConf
         }
 
         let label = if rel.is_empty() { "/" } else { &rel };
-        let ok = match fs::read(&full_path) {
+        let t_file = Instant::now();
+        let t_read = Instant::now();
+        let read_res = fs::read(&full_path);
+        let read_ms = t_read.elapsed().as_millis();
+        let (ok, encode_ms, err_msg) = match read_res {
             Ok(bytes) => {
+                let t_enc = Instant::now();
                 let exif = read_exif_metadata_from_bytes(&full_path, &bytes);
-                encode_and_store_from_bytes(
+                let res = encode_and_store_from_bytes(
                     &abs_dir,
                     label,
                     &file_name,
@@ -407,13 +429,30 @@ fn run_scan_loop(state: Arc<Mutex<ScannerInner>>, generation: u64, cfg: ScanConf
                     exif,
                     cfg.max_edge,
                     cfg.quality,
-                )
-                .is_ok()
+                );
+                let enc_ms = t_enc.elapsed().as_millis();
+                match res {
+                    Ok(_) => (true, enc_ms, String::new()),
+                    Err(e) => (false, enc_ms, e),
+                }
             }
-            Err(_) => false,
+            Err(e) => (false, 0, format!("read failed: {e}")),
         };
         drop(guard);
         drop(encode_slot);
+
+        crate::perf_log::log_lazy("scan.file", || {
+            format!(
+                "folder={:?} file={:?} ok={} read_ms={} encode_store_ms={} total_ms={} err={:?}",
+                label,
+                file_name,
+                ok,
+                read_ms,
+                encode_ms,
+                t_file.elapsed().as_millis(),
+                err_msg
+            )
+        });
 
         if ok {
             if let Some(s) = summaries.get_mut(&rel) {

@@ -6,6 +6,7 @@ import {
   DirectoryNode,
   DirectorySortOrder,
   ExifMetadata,
+  PerfLogInfo,
   RatingFilter,
   RecycleBinEntry,
   RepoFileInfo,
@@ -538,6 +539,31 @@ export const api = {
       currentFile: '',
       percent: 0,
     });
+  },
+
+  getPerfLogInfo(): Promise<PerfLogInfo> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<PerfLogInfo>('get_perf_log_info');
+    }
+    return Promise.resolve({
+      enabled: false,
+      path: '',
+      sizeBytes: 0,
+    });
+  },
+
+  clearPerfLog(): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<void>('clear_perf_log');
+    }
+    return Promise.resolve();
+  },
+
+  logPerfEvent(event: string, details: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<void>('log_perf_event', { event, details }).catch(() => {});
+    }
+    return Promise.resolve();
   },
 };
 

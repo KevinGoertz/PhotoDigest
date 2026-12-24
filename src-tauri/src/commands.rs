@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::http::{Response, StatusCode};
 use tauri_plugin_dialog::DialogExt;
 
@@ -35,6 +35,8 @@ pub struct AppConfig {
     pub thumb_quality: u8,
     pub dir_sort_order: String,
     pub python_rename_script_path: String,
+    #[serde(default)]
+    pub perf_log_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +245,7 @@ pub(crate) fn load_config_inner() -> AppConfig {
             thumb_quality: 88,
             dir_sort_order: "name-asc".into(),
             python_rename_script_path: String::new(),
+            perf_log_enabled: false,
         };
         let _ = ensure_recycle_bin(Path::new(&default_cfg.library_path));
         if let Ok(json) = serde_json::to_string_pretty(&default_cfg) {
@@ -250,6 +253,11 @@ pub(crate) fn load_config_inner() -> AppConfig {
         }
         default_cfg
     });
+
+    crate::perf_log::init(
+        app_data_dir().join(crate::perf_log::PERF_LOG_FILENAME),
+        cfg.perf_log_enabled,
+    );
 
     if let Ok(mut guard) = config_cache().write() {
         *guard = Some(cfg.clone());
@@ -355,27 +363,42 @@ fn sort_nodes(nodes: &mut [DirectoryNode], sort_order: &str) {
     });
 }
 
-fn has_subdirectories(dir: &Path) -> bool {
+/// Single-pass child folder summary: counts supported images, checks for `image_cache.db`,
+/// and detects non-skipped subdirectories in ONE `read_dir` call (3x fewer SMB round trips!).
+fn summarize_child_folder(dir: &Path) -> (usize, bool, bool) {
     let Ok(entries) = fs::read_dir(dir) else {
-        return false;
+        return (0, false, false);
     };
+    let mut photo_count = 0usize;
+    let mut has_cache_db = false;
+    let mut has_children = false;
+
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
         };
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
         if ft.is_dir() {
-            if let Some(name) = entry.file_name().to_str() {
-                if !should_skip_dir_name(name) {
-                    return true;
-                }
+            if !has_children && !should_skip_dir_name(name) {
+                has_children = true;
+            }
+        } else if ft.is_file() {
+            if name.eq_ignore_ascii_case(CACHE_DB_FILENAME) {
+                has_cache_db = true;
+            } else if crate::cache::is_supported_image_name(name) {
+                photo_count += 1;
             }
         }
     }
-    false
+    (photo_count, has_cache_db, has_children)
 }
 
 /// Fast single-level directory listing — never recursively crawls a whole drive!
 fn read_direct_children(abs_dir: &Path, rel_posix: &str, sort_order: &str) -> Vec<DirectoryNode> {
+    let t_total = Instant::now();
     let mut children = Vec::new();
     let Ok(entries) = fs::read_dir(abs_dir) else {
         return children;
@@ -394,13 +417,14 @@ fn read_direct_children(abs_dir: &Path, rel_posix: &str, sort_order: &str) -> Ve
         if should_skip_dir_name(name) {
             continue;
         }
+        let t_child = Instant::now();
         let p = entry.path();
         let child_rel = if rel_posix.is_empty() {
             name.to_string()
         } else {
             format!("{rel_posix}/{name}")
         };
-        let photo_count = list_image_files_on_disk(&p).len();
+        let (photo_count, has_cache_db, has_children) = summarize_child_folder(&p);
         let modified_at = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -408,8 +432,12 @@ fn read_direct_children(abs_dir: &Path, rel_posix: &str, sort_order: &str) -> Ve
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let has_cache_db = p.join(CACHE_DB_FILENAME).exists();
-        let has_children = has_subdirectories(&p);
+        let child_ms = t_child.elapsed().as_millis();
+        if child_ms >= 50 {
+            crate::perf_log::log_lazy("tree.child_slow", || {
+                format!("folder={:?} photos={} ms={}", child_rel, photo_count, child_ms)
+            });
+        }
 
         children.push(DirectoryNode {
             name: name.to_string(),
@@ -423,6 +451,14 @@ fn read_direct_children(abs_dir: &Path, rel_posix: &str, sort_order: &str) -> Ve
         });
     }
     sort_nodes(&mut children, sort_order);
+    crate::perf_log::log_lazy("tree.children", || {
+        format!(
+            "parent={:?} count={} total_ms={}",
+            if rel_posix.is_empty() { "/" } else { rel_posix },
+            children.len(),
+            t_total.elapsed().as_millis()
+        )
+    });
     children
 }
 
@@ -450,6 +486,7 @@ pub async fn save_config(config: AppConfig) -> Result<AppConfig, String> {
             thumb_quality: config.thumb_quality.clamp(50, 98),
             dir_sort_order: sort,
             python_rename_script_path: config.python_rename_script_path.trim().to_string(),
+            perf_log_enabled: config.perf_log_enabled,
         };
         let _ = ensure_recycle_bin(lib_path);
         let json = serde_json::to_string_pretty(&sanitized)
@@ -458,6 +495,10 @@ pub async fn save_config(config: AppConfig) -> Result<AppConfig, String> {
         if let Ok(mut guard) = config_cache().write() {
             *guard = Some(sanitized.clone());
         }
+        crate::perf_log::init(
+            app_data_dir().join(crate::perf_log::PERF_LOG_FILENAME),
+            sanitized.perf_log_enabled,
+        );
         crate::scanner::stop_background_scan();
         Ok(sanitized)
     })
@@ -776,7 +817,9 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
 
         // 2. FAST PATH: serve cached BLOB directly from pooled read-only SQLite connection
         //    with ZERO base64 encoding, ZERO JSON serialization, and ZERO per-file SMB stat()!
+        let t_req = Instant::now();
         let norm_variant = if variant == "small" { "small" } else { "view" };
+        let t_lookup = Instant::now();
         if let Some(blob) = lookup_cached_blob_fast(
             &abs_dir,
             file_name,
@@ -785,6 +828,19 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
             expected_size,
             expected_mtime,
         ) {
+            let lookup_ms = t_lookup.elapsed().as_millis();
+            let blob_len = blob.len();
+            crate::perf_log::log_lazy("pdimg.photo", || {
+                format!(
+                    "variant={} status=hit folder={:?} file={:?} lookup_ms={} total_ms={} bytes={}",
+                    norm_variant,
+                    rel,
+                    file_name,
+                    lookup_ms,
+                    t_req.elapsed().as_millis(),
+                    blob_len
+                )
+            });
             return binary_response(
                 StatusCode::OK,
                 "image/jpeg",
@@ -792,12 +848,14 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
                 blob,
             );
         }
+        let lookup_ms = t_lookup.elapsed().as_millis();
 
         let label = if rel.is_empty() { "/" } else { &rel };
 
         // 3. Cache miss for Viewer (`view`): return raw image bytes immediately and transcode
         //    small+view previews to `image_cache.db` in the background from the same bytes.
         if norm_variant == "view" {
+            let t_read = Instant::now();
             let fs_meta = match fs::metadata(&abs_file) {
                 Ok(m) => m,
                 Err(e) => {
@@ -817,12 +875,16 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
                     return text_error_response(StatusCode::NOT_FOUND, &format!("Read failed: {e}"))
                 }
             };
+            let read_ms = t_read.elapsed().as_millis();
+            let raw_len = bytes.len();
             let mime = image_mime_for_path(&abs_file);
             let resp_bytes = bytes.clone();
 
+            let mut encode_queued = false;
             if let (Some(guard), Some(encode_slot)) =
                 (try_claim_cache_job(&abs_file), try_claim_encode_slot())
             {
+                encode_queued = true;
                 let bg_dir = abs_dir;
                 let bg_label = label.to_string();
                 let bg_file = file_name.clone();
@@ -832,8 +894,9 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
                 tauri::async_runtime::spawn_blocking(move || {
                     let _guard = guard;
                     let _slot = encode_slot;
+                    let t_enc = Instant::now();
                     let exif = read_exif_metadata_from_bytes(&bg_path, &bytes);
-                    let _ = encode_and_store_from_bytes(
+                    let res = encode_and_store_from_bytes(
                         &bg_dir,
                         &bg_label,
                         &bg_file,
@@ -844,8 +907,35 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
                         bg_max_edge,
                         bg_quality,
                     );
+                    let (ok, err_msg) = match res {
+                        Ok(_) => (true, String::new()),
+                        Err(e) => (false, e),
+                    };
+                    crate::perf_log::log_lazy("pdimg.encode_bg", || {
+                        format!(
+                            "folder={:?} file={:?} ok={} ms={} err={:?}",
+                            bg_label,
+                            bg_file,
+                            ok,
+                            t_enc.elapsed().as_millis(),
+                            err_msg
+                        )
+                    });
                 });
             }
+
+            crate::perf_log::log_lazy("pdimg.photo", || {
+                format!(
+                    "variant=view status=miss folder={:?} file={:?} lookup_ms={} read_ms={} total_ms={} bytes={} encode_queued={}",
+                    rel,
+                    file_name,
+                    lookup_ms,
+                    read_ms,
+                    t_req.elapsed().as_millis(),
+                    raw_len,
+                    encode_queued
+                )
+            });
 
             return binary_response(
                 StatusCode::OK,
@@ -1537,6 +1627,24 @@ pub async fn get_background_scan_status() -> Result<crate::scanner::BackgroundSc
     Ok(crate::scanner::get_background_scan_status())
 }
 
+#[tauri::command]
+pub async fn get_perf_log_info() -> Result<crate::perf_log::PerfLogInfo, String> {
+    let _ = load_config_inner();
+    Ok(crate::perf_log::get_info())
+}
+
+#[tauri::command]
+pub async fn clear_perf_log() -> Result<(), String> {
+    let _ = load_config_inner();
+    crate::perf_log::clear_log()
+}
+
+#[tauri::command]
+pub async fn log_perf_event(event: String, details: String) -> Result<(), String> {
+    crate::perf_log::log_event(&event, &details);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1657,6 +1765,7 @@ mod tests {
             thumb_quality: 85,
             dir_sort_order: "name-asc".into(),
             python_rename_script_path: String::new(),
+            perf_log_enabled: false,
         };
 
         let query = format!("folder=Trip&file=pic.jpg&variant=view&s={fsize}&m={mtime}");
@@ -1679,5 +1788,29 @@ mod tests {
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 
         crate::cache::invalidate_readonly_conn(&sub);
+    }
+
+    #[test]
+    fn summarize_child_folder_counts_images_db_and_subdirs_single_pass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        fs::write(root.join("a.jpg"), b"x").expect("write a.jpg");
+        fs::write(root.join("b.PNG"), b"x").expect("write b.PNG");
+        fs::write(root.join("notes.txt"), b"x").expect("write notes.txt");
+        fs::write(root.join(".hidden.jpg"), b"x").expect("write .hidden.jpg");
+        fs::write(root.join(CACHE_DB_FILENAME), b"db").expect("write db");
+        fs::create_dir_all(root.join(".recycle_bin")).expect("mkdir .recycle_bin");
+
+        let (count_no_sub, has_db, has_children_no_sub) = summarize_child_folder(root);
+        assert_eq!(count_no_sub, 2);
+        assert!(has_db);
+        assert!(!has_children_no_sub);
+
+        fs::create_dir_all(root.join("SubAlbum")).expect("mkdir SubAlbum");
+        let (count_with_sub, has_db_2, has_children_with_sub) = summarize_child_folder(root);
+        assert_eq!(count_with_sub, 2);
+        assert!(has_db_2);
+        assert!(has_children_with_sub);
     }
 }
