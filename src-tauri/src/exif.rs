@@ -39,6 +39,11 @@ pub struct ExifMetadata {
     pub focal_length: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orientation: Option<u16>,
+    /// True once cached thumbnails in `image_cache.db` have been physically rotated
+    /// according to EXIF `orientation` (1..=8). Older caches default to `false` so
+    /// sideways photos (`orientation` in 2..=8) are automatically re-baked upright.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub orientation_baked: bool,
 }
 
 pub fn rating_to_percent(rating: u8) -> u16 {
@@ -927,6 +932,7 @@ mod tests {
             iso: Some(400),
             focal_length: Some(50),
             orientation: Some(1),
+            orientation_baked: false,
         };
 
         let payload = build_exif_app1_payload(&original, 4);

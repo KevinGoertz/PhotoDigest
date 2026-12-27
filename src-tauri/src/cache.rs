@@ -24,6 +24,37 @@ const SMALL_THUMB_MAX_EDGE: u32 = 360;
 const SMALL_THUMB_QUALITY: u8 = 78;
 const SCHEMA_VERSION: &str = "1";
 
+/// Applies EXIF IFD0 Orientation (tag `0x0112`, values 1..=8) to decoded pixel data
+/// so resized JPEG cache entries (which omit EXIF segments) always display upright.
+pub fn apply_exif_orientation(img: DynamicImage, orientation: Option<u16>) -> DynamicImage {
+    match orientation {
+        Some(2) => img.fliph(),
+        Some(3) => img.rotate180(),
+        Some(4) => img.flipv(),
+        Some(5) => img.rotate90().fliph(),
+        Some(6) => img.rotate90(),
+        Some(7) => img.rotate270().fliph(),
+        Some(8) => img.rotate270(),
+        _ => img,
+    }
+}
+
+/// Returns true when a cached entry has a non-normal EXIF orientation (2..=8) that
+/// has not yet been physically rotated into the cached JPEG pixels.
+pub fn needs_orientation_rebake(exif: &ExifMetadata) -> bool {
+    !exif.orientation_baked && matches!(exif.orientation, Some(2..=8))
+}
+
+fn needs_orientation_rebake_json(exif_str: &str) -> bool {
+    // Fast skip when no orientation tag is present at all (most landscape/stripped files).
+    if !exif_str.contains("\"orientation\"") {
+        return false;
+    }
+    serde_json::from_str::<ExifMetadata>(exif_str)
+        .map(|exif| needs_orientation_rebake(&exif))
+        .unwrap_or(false)
+}
+
 // Allow up to 512 MB of SQLite page cache per pooled read-only connection so an entire
 // 1,000-photo directory (~250–450 MB) fits in RAM once read without re-fetching over SMB.
 // SQLite only allocates RAM for pages actually accessed.
@@ -512,44 +543,54 @@ pub fn list_folder_fast(
     let db_stat_ms = t_stat.elapsed().as_millis();
 
     let t_sql = Instant::now();
-    if let Some(conn_arc) = get_readonly_conn(dir_path) {
-        let mut ok = false;
-        if let Ok(conn) = conn_arc.lock() {
-            if let Ok(mut stmt) = conn.prepare_cached(
-                "SELECT file_name, file_size, modified_at, rating, width, height,
-                        date_taken, exif_json, cache_max_edge, updated_at
-                 FROM images",
-            ) {
-                if let Ok(rows) = stmt.query_map([], |row| {
-                    let exif_str: String = row.get(7)?;
-                    let rating_val: i64 = row.get(3)?;
-                    let exif: ExifMetadata =
-                        serde_json::from_str(&exif_str).unwrap_or(ExifMetadata {
+    // Skip opening SQLite entirely when `image_cache.db` does not exist — avoids a wasted
+    // SMB metadata/open round trip on every parent folder and uncached directory.
+    if db_size_bytes > 0 {
+        if let Some(conn_arc) = get_readonly_conn(dir_path) {
+            let mut ok = false;
+            if let Ok(conn) = conn_arc.lock() {
+                if let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT file_name, file_size, modified_at, rating, width, height,
+                            date_taken, exif_json, cache_max_edge, updated_at
+                     FROM images",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |row| {
+                        let exif_str: String = row.get(7)?;
+                        let rating_val: i64 = row.get(3)?;
+                        let exif: ExifMetadata =
+                            serde_json::from_str(&exif_str).unwrap_or(ExifMetadata {
+                                rating: rating_val as u8,
+                                ..Default::default()
+                            });
+                        let raw_updated_at: i64 = row.get(9)?;
+                        let updated_at = if needs_orientation_rebake(&exif) {
+                            0
+                        } else {
+                            raw_updated_at
+                        };
+                        Ok(CachedImageRecord {
+                            file_name: row.get(0)?,
+                            file_size: row.get::<_, i64>(1)? as u64,
+                            modified_at: row.get(2)?,
                             rating: rating_val as u8,
-                            ..Default::default()
-                        });
-                    Ok(CachedImageRecord {
-                        file_name: row.get(0)?,
-                        file_size: row.get::<_, i64>(1)? as u64,
-                        modified_at: row.get(2)?,
-                        rating: rating_val as u8,
-                        width: row.get(4)?,
-                        height: row.get(5)?,
-                        date_taken: row.get(6)?,
-                        exif,
-                        cache_max_edge: row.get(8)?,
-                        updated_at: row.get(9)?,
-                    })
-                }) {
-                    for r in rows.flatten() {
-                        cached_map.insert(r.file_name.clone(), r);
+                            width: row.get(4)?,
+                            height: row.get(5)?,
+                            date_taken: row.get(6)?,
+                            exif,
+                            cache_max_edge: row.get(8)?,
+                            updated_at,
+                        })
+                    }) {
+                        for r in rows.flatten() {
+                            cached_map.insert(r.file_name.clone(), r);
+                        }
+                        ok = true;
                     }
-                    ok = true;
                 }
             }
-        }
-        if !ok {
-            invalidate_readonly_conn(dir_path);
+            if !ok {
+                invalidate_readonly_conn(dir_path);
+            }
         }
     }
     let sqlite_ms = t_sql.elapsed().as_millis();
@@ -612,9 +653,11 @@ fn generate_entry_data(
     let meta = fs::metadata(full_path).map_err(|e| format!("Stat failed: {e}"))?;
     let file_size = meta.len();
     let modified_at = metadata_mtime_ms(&meta);
-    let exif = read_exif_metadata(full_path);
+    let mut exif = read_exif_metadata(full_path);
 
-    let img = image::open(full_path).map_err(|e| format!("Image decode failed: {e}"))?;
+    let raw_img = image::open(full_path).map_err(|e| format!("Image decode failed: {e}"))?;
+    let img = apply_exif_orientation(raw_img, exif.orientation);
+    exif.orientation_baked = true;
     let (width, height) = (img.width(), img.height());
     let thumb_small = encode_resized_jpeg(&img, SMALL_THUMB_MAX_EDGE, SMALL_THUMB_QUALITY)?;
     let thumb_view = encode_resized_jpeg(&img, max_edge, quality)?;
@@ -764,9 +807,9 @@ pub fn lookup_cached_blob_fast(
 ) -> Option<Vec<u8>> {
     let conn_arc = get_readonly_conn(dir_path)?;
     let sql = if variant == "small" {
-        "SELECT thumb_small, file_size, modified_at, cache_max_edge FROM images WHERE file_name = ?1"
+        "SELECT thumb_small, file_size, modified_at, cache_max_edge, exif_json FROM images WHERE file_name = ?1"
     } else {
-        "SELECT thumb_view, file_size, modified_at, cache_max_edge FROM images WHERE file_name = ?1"
+        "SELECT thumb_view, file_size, modified_at, cache_max_edge, exif_json FROM images WHERE file_name = ?1"
     };
 
     let mut failed = false;
@@ -778,14 +821,15 @@ pub fn lookup_cached_blob_fast(
                 let c_size: i64 = row.get(1)?;
                 let c_mtime: i64 = row.get(2)?;
                 let c_edge: u32 = row.get(3)?;
-                Ok((blob, c_size as u64, c_mtime, c_edge))
+                let exif_str: String = row.get(4)?;
+                Ok((blob, c_size as u64, c_mtime, c_edge, exif_str))
             })
             .optional()
         });
 
         match query_res {
-            Ok(Some((Some(blob), c_size, c_mtime, c_edge))) => {
-                if blob.is_empty() {
+            Ok(Some((Some(blob), c_size, c_mtime, c_edge, exif_str))) => {
+                if blob.is_empty() || needs_orientation_rebake_json(&exif_str) {
                     None
                 } else if variant != "small" && c_edge != max_edge {
                     None
@@ -828,17 +872,21 @@ pub fn get_cached_fresh_map(dir_path: &Path) -> HashMap<String, (u64, i64, u32, 
             .prepare_cached(
                 "SELECT file_name, file_size, modified_at, cache_max_edge,
                         (thumb_small IS NOT NULL AND length(thumb_small) > 0
-                         AND thumb_view IS NOT NULL AND length(thumb_view) > 0)
+                         AND thumb_view IS NOT NULL AND length(thumb_view) > 0),
+                        exif_json
                  FROM images",
             )
             .and_then(|mut stmt| {
                 let rows = stmt.query_map([], |row| {
+                    let has_blobs: bool = row.get(4)?;
+                    let exif_str: String = row.get(5)?;
+                    let fresh_blobs = has_blobs && !needs_orientation_rebake_json(&exif_str);
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, i64>(1)? as u64,
                         row.get::<_, i64>(2)?,
                         row.get::<_, u32>(3)?,
-                        row.get::<_, bool>(4)?,
+                        fresh_blobs,
                     ))
                 })?;
                 for r in rows.flatten() {
@@ -920,6 +968,9 @@ pub fn lookup_cached_thumbnail_and_meta(
                 rating: r as u8,
                 ..Default::default()
             });
+            if needs_orientation_rebake(&exif) {
+                return None;
+            }
             let rec = CachedImageRecord {
                 file_name: file_name.to_string(),
                 file_size: fsize,
@@ -948,11 +999,13 @@ pub fn encode_and_store_from_bytes(
     bytes: &[u8],
     file_size: u64,
     modified_at: i64,
-    exif: ExifMetadata,
+    mut exif: ExifMetadata,
     max_edge: u32,
     quality: u8,
 ) -> Result<(CachedImageRecord, Vec<u8>, Vec<u8>), String> {
-    let img = image::load_from_memory(bytes).map_err(|e| format!("Image decode failed: {e}"))?;
+    let raw_img = image::load_from_memory(bytes).map_err(|e| format!("Image decode failed: {e}"))?;
+    let img = apply_exif_orientation(raw_img, exif.orientation);
+    exif.orientation_baked = true;
     let (width, height) = (img.width(), img.height());
     let thumb_small = encode_resized_jpeg(&img, SMALL_THUMB_MAX_EDGE, SMALL_THUMB_QUALITY)?;
     let thumb_view = encode_resized_jpeg(&img, max_edge, quality)?;
@@ -1107,11 +1160,30 @@ pub fn update_cache_rating(
     let lock = get_dir_lock(dir_path);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let conn = open_db(dir_path, directory_label)?;
-    let exif_json = serde_json::to_string(updated_exif).unwrap_or_else(|_| "{}".into());
+    // Preserve `orientation_baked` from the existing cache row when orientation is unchanged
+    // so rating a portrait photo does not trigger an unnecessary thumbnail re-encode.
+    let mut exif_to_store = updated_exif.clone();
+    if let Ok(Some(existing_exif_str)) = conn
+        .query_row(
+            "SELECT exif_json FROM images WHERE file_name = ?1",
+            params![file_name],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    {
+        if let Ok(existing_exif) = serde_json::from_str::<ExifMetadata>(&existing_exif_str) {
+            if existing_exif.orientation_baked
+                && existing_exif.orientation == exif_to_store.orientation
+            {
+                exif_to_store.orientation_baked = true;
+            }
+        }
+    }
+    let exif_json = serde_json::to_string(&exif_to_store).unwrap_or_else(|_| "{}".into());
     conn.execute(
         "UPDATE images SET rating = ?1, exif_json = ?2, file_size = ?3, modified_at = ?4, updated_at = ?5 WHERE file_name = ?6",
         params![
-            updated_exif.rating as i64,
+            exif_to_store.rating as i64,
             exif_json,
             meta.len() as i64,
             mtime,
@@ -1520,5 +1592,127 @@ mod tests {
         assert!(rows.iter().all(|r| r.updated_at > 0));
 
         invalidate_readonly_conn(dir.path());
+    }
+
+    #[test]
+    fn apply_exif_orientation_rotates_and_flips_pixels() {
+        let mut buf = image::RgbImage::new(4, 2);
+        buf.put_pixel(0, 0, image::Rgb([255, 0, 0])); // top-left = red
+        buf.put_pixel(3, 1, image::Rgb([0, 0, 255])); // bottom-right = blue
+        let src = DynamicImage::ImageRgb8(buf);
+
+        // Orientation 1 / None: unchanged
+        let o1 = apply_exif_orientation(src.clone(), Some(1)).to_rgb8();
+        assert_eq!(o1.dimensions(), (4, 2));
+        assert_eq!(*o1.get_pixel(0, 0), image::Rgb([255, 0, 0]));
+
+        // Orientation 3: rotate 180
+        let o3 = apply_exif_orientation(src.clone(), Some(3)).to_rgb8();
+        assert_eq!(o3.dimensions(), (4, 2));
+        assert_eq!(*o3.get_pixel(0, 0), image::Rgb([0, 0, 255]));
+        assert_eq!(*o3.get_pixel(3, 1), image::Rgb([255, 0, 0]));
+
+        // Orientation 6: rotate 90 CW (swaps dimensions 4x2 -> 2x4; top-left moves to top-right)
+        let o6 = apply_exif_orientation(src.clone(), Some(6)).to_rgb8();
+        assert_eq!(o6.dimensions(), (2, 4));
+        assert_eq!(*o6.get_pixel(1, 0), image::Rgb([255, 0, 0]));
+
+        // Orientation 8: rotate 270 CW / 90 CCW (top-left moves to bottom-left)
+        let o8 = apply_exif_orientation(src.clone(), Some(8)).to_rgb8();
+        assert_eq!(o8.dimensions(), (2, 4));
+        assert_eq!(*o8.get_pixel(0, 3), image::Rgb([255, 0, 0]));
+
+        // Orientation 5 & 7 swap dimensions too
+        assert_eq!(apply_exif_orientation(src.clone(), Some(5)).to_rgb8().dimensions(), (2, 4));
+        assert_eq!(apply_exif_orientation(src, Some(7)).to_rgb8().dimensions(), (2, 4));
+    }
+
+    #[test]
+    fn legacy_sideways_cache_row_is_invalidated_and_rebaked_upright() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_name = "sideways.jpg";
+        let full_path = dir.path().join(file_name);
+        let bytes = sample_jpeg_bytes(400, 200);
+        fs::write(&full_path, &bytes).expect("write image");
+        let meta = fs::metadata(&full_path).expect("stat");
+        let fsize = meta.len();
+        let mtime = metadata_mtime_ms(&meta);
+
+        // Simulate a legacy cache row written before orientation baking existed
+        let legacy_exif = ExifMetadata {
+            orientation: Some(6),
+            orientation_baked: false,
+            ..Default::default()
+        };
+        assert!(needs_orientation_rebake(&legacy_exif));
+        let legacy_json = serde_json::to_string(&legacy_exif).expect("serialize");
+        assert!(needs_orientation_rebake_json(&legacy_json));
+
+        {
+            let lock = get_dir_lock(dir.path());
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = open_db(dir.path(), "orient_dir").expect("open db");
+            conn.execute(
+                "INSERT OR REPLACE INTO images (
+                   file_name, file_size, modified_at, rating, width, height,
+                   date_taken, exif_json, thumb_small, thumb_view, cache_max_edge, updated_at
+                 ) VALUES (?1, ?2, ?3, 0, 400, 200, '', ?4, ?5, ?5, 1600, 12345)",
+                params![file_name, fsize as i64, mtime, legacy_json, &bytes],
+            )
+            .expect("insert legacy row");
+        }
+
+        // All read paths treat legacy sideways rows as stale so they auto-refresh upright
+        assert!(lookup_cached_blob_fast(dir.path(), file_name, "view", 1600, Some(fsize), Some(mtime)).is_none());
+        let (rows, _) = list_folder_fast(dir.path(), "orient_dir", 1600).expect("list fast");
+        assert_eq!(rows[0].updated_at, 0);
+        let fresh_map = get_cached_fresh_map(dir.path());
+        assert_eq!(fresh_map.get(file_name).map(|v| v.3), Some(false));
+
+        // Re-encoding bakes orientation 6 (400x200 -> 200x400) and marks orientation_baked = true
+        let (rec, _, _) = encode_and_store_from_bytes(
+            dir.path(),
+            "orient_dir",
+            file_name,
+            &bytes,
+            fsize,
+            mtime,
+            legacy_exif,
+            1600,
+            85,
+        )
+        .expect("rebake");
+        assert_eq!(rec.width, 200);
+        assert_eq!(rec.height, 400);
+        assert!(rec.exif.orientation_baked);
+
+        // Now fast lookup succeeds and scanner considers it fresh
+        assert!(lookup_cached_blob_fast(dir.path(), file_name, "view", 1600, Some(fsize), Some(mtime)).is_some());
+        let fresh_after = get_cached_fresh_map(dir.path());
+        assert_eq!(fresh_after.get(file_name).map(|v| v.3), Some(true));
+
+        // Rating update preserves orientation_baked so it doesn't force another re-decode
+        let rated_exif = ExifMetadata {
+            rating: 4,
+            rating_percent: 75,
+            orientation: Some(6),
+            orientation_baked: false,
+            ..Default::default()
+        };
+        update_cache_rating(dir.path(), "orient_dir", file_name, &rated_exif).expect("update rating");
+        assert!(lookup_cached_blob_fast(dir.path(), file_name, "view", 1600, Some(fsize), Some(mtime)).is_some());
+
+        invalidate_readonly_conn(dir.path());
+    }
+
+    #[test]
+    fn list_folder_fast_skips_sqlite_when_db_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("only.jpg"), sample_jpeg_bytes(100, 100)).expect("write");
+        let (rows, db_size) = list_folder_fast(dir.path(), "uncached", 1600).expect("list");
+        assert_eq!(db_size, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].updated_at, 0);
+        assert!(!dir.path().join(CACHE_DB_FILENAME).exists());
     }
 }

@@ -5,12 +5,12 @@
 // even when pointed at massive multi-terabyte photo archives.
 
 use crate::cache::{
-    encode_and_store_from_bytes, encode_resized_jpeg, file_mtime_ms, get_cached_thumbnail_and_meta,
-    get_directory_cache_stats, list_folder_fast, list_image_files_on_disk,
-    lookup_cached_blob_fast, lookup_cached_thumbnail_and_meta, prune_missing_cache_entries,
-    record_foreground_activity, remove_cache_entry, sync_directory_cache, try_claim_cache_job,
-    try_claim_encode_slot, update_cache_rating, CachedImageRecord, DirectoryCacheStats,
-    CACHE_DB_FILENAME,
+    apply_exif_orientation, encode_and_store_from_bytes, encode_resized_jpeg, file_mtime_ms,
+    get_cached_thumbnail_and_meta, get_directory_cache_stats, list_folder_fast,
+    list_image_files_on_disk, lookup_cached_blob_fast, lookup_cached_thumbnail_and_meta,
+    prune_missing_cache_entries, record_foreground_activity, remove_cache_entry,
+    sync_directory_cache, try_claim_cache_job, try_claim_encode_slot, update_cache_rating,
+    CachedImageRecord, DirectoryCacheStats, CACHE_DB_FILENAME,
 };
 use crate::exif::{read_exif_metadata, read_exif_metadata_from_bytes, write_exif_rating, ExifMetadata};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -20,7 +20,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::http::{Response, StatusCode};
 use tauri_plugin_dialog::DialogExt;
@@ -415,12 +416,44 @@ fn summarize_child_folder(dir: &Path) -> (usize, bool, bool) {
     (photo_count, has_cache_db, has_children)
 }
 
+const MAX_TREE_CHILD_WORKERS: usize = 6;
+
+fn build_child_node(name: String, path: PathBuf, child_rel: String) -> DirectoryNode {
+    let t_child = Instant::now();
+    let (photo_count, has_cache_db, has_children) = summarize_child_folder(&path);
+    let modified_at = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let child_ms = t_child.elapsed().as_millis();
+    if child_ms >= 50 {
+        crate::perf_log::log_lazy("tree.child_slow", || {
+            format!("folder={:?} photos={} ms={}", child_rel, photo_count, child_ms)
+        });
+    }
+
+    DirectoryNode {
+        name,
+        path: child_rel,
+        photo_count,
+        total_photo_count: photo_count,
+        modified_at,
+        has_cache_db,
+        has_children,
+        children: Vec::new(),
+    }
+}
+
 /// Fast single-level directory listing — never recursively crawls a whole drive!
+/// Uses bounded parallelism (`MAX_TREE_CHILD_WORKERS`) so opening parent folders over SMB
+/// overlaps child directory round trips instead of blocking serially.
 fn read_direct_children(abs_dir: &Path, rel_posix: &str, sort_order: &str) -> Vec<DirectoryNode> {
     let t_total = Instant::now();
-    let mut children = Vec::new();
+    let mut pending: Vec<(String, PathBuf, String)> = Vec::new();
     let Ok(entries) = fs::read_dir(abs_dir) else {
-        return children;
+        return Vec::new();
     };
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else {
@@ -436,39 +469,39 @@ fn read_direct_children(abs_dir: &Path, rel_posix: &str, sort_order: &str) -> Ve
         if should_skip_dir_name(name) {
             continue;
         }
-        let t_child = Instant::now();
-        let p = entry.path();
         let child_rel = if rel_posix.is_empty() {
             name.to_string()
         } else {
             format!("{rel_posix}/{name}")
         };
-        let (photo_count, has_cache_db, has_children) = summarize_child_folder(&p);
-        let modified_at = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let child_ms = t_child.elapsed().as_millis();
-        if child_ms >= 50 {
-            crate::perf_log::log_lazy("tree.child_slow", || {
-                format!("folder={:?} photos={} ms={}", child_rel, photo_count, child_ms)
-            });
-        }
-
-        children.push(DirectoryNode {
-            name: name.to_string(),
-            path: child_rel,
-            photo_count,
-            total_photo_count: photo_count,
-            modified_at,
-            has_cache_db,
-            has_children,
-            children: Vec::new(),
-        });
+        pending.push((name.to_string(), entry.path(), child_rel));
     }
+
+    let mut children = if pending.len() <= 1 {
+        pending
+            .into_iter()
+            .map(|(name, p, child_rel)| build_child_node(name, p, child_rel))
+            .collect()
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let out = Mutex::new(Vec::with_capacity(pending.len()));
+        let worker_count = pending.len().min(MAX_TREE_CHILD_WORKERS);
+        let items = &pending;
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((name, path, child_rel)) = items.get(idx) else {
+                        break;
+                    };
+                    let node = build_child_node(name.clone(), path.clone(), child_rel.clone());
+                    out.lock().unwrap_or_else(|e| e.into_inner()).push(node);
+                });
+            }
+        });
+        out.into_inner().unwrap_or_else(|e| e.into_inner())
+    };
+
     sort_nodes(&mut children, sort_order);
     crate::perf_log::log_lazy("tree.children", || {
         format!(
@@ -541,6 +574,7 @@ pub async fn pick_library_folder(app: tauri::AppHandle) -> Result<Option<String>
 #[tauri::command]
 pub async fn list_tree(sort: Option<String>) -> Result<TreeResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        record_foreground_activity();
         let cfg = load_config_inner();
         let sort_order = sort.unwrap_or_else(|| cfg.dir_sort_order.clone());
         let lib_root = Path::new(&cfg.library_path);
@@ -579,6 +613,7 @@ pub async fn list_folder_children(
     sort: Option<String>,
 ) -> Result<Vec<DirectoryNode>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        record_foreground_activity();
         let cfg = load_config_inner();
         let sort_order = sort.unwrap_or_else(|| cfg.dir_sort_order.clone());
         let (abs_dir, rel) = resolve_safe_folder(Path::new(&cfg.library_path), &folder)?;
@@ -599,6 +634,7 @@ pub async fn list_folder_photos(
     rating: String,
 ) -> Result<FolderPhotosResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        record_foreground_activity();
         let cfg = load_config_inner();
         let (abs_dir, rel) = resolve_safe_folder(Path::new(&cfg.library_path), &folder)?;
         if !abs_dir.exists() || !abs_dir.is_dir() {
@@ -785,7 +821,9 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
             return text_error_response(StatusCode::NOT_FOUND, "Recycle bin entry not found");
         };
         let full = bin.join(&entry.stored_file_name);
-        match image::open(&full).and_then(|img| {
+        let orientation = read_exif_metadata(&full).orientation;
+        match image::open(&full).and_then(|raw_img| {
+            let img = apply_exif_orientation(raw_img, orientation);
             encode_resized_jpeg(&img, 360, 78).map_err(|_| {
                 image::ImageError::IoError(std::io::Error::new(
                     std::io::ErrorKind::Other,
@@ -1489,7 +1527,9 @@ pub async fn get_recycle_bin_data_url(recycle_id: String) -> Result<String, Stri
             .find(|e| e.recycle_id == recycle_id)
             .ok_or_else(|| "Recycle bin entry not found".to_string())?;
         let full = bin.join(&entry.stored_file_name);
-        let img = image::open(&full).map_err(|e| format!("Failed opening image: {e}"))?;
+        let orientation = read_exif_metadata(&full).orientation;
+        let raw_img = image::open(&full).map_err(|e| format!("Failed opening image: {e}"))?;
+        let img = apply_exif_orientation(raw_img, orientation);
         let bytes = encode_resized_jpeg(&img, 360, 78)?;
         Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&bytes)))
     })
@@ -2105,5 +2145,29 @@ mod tests {
         assert_eq!(pruned, 1);
 
         crate::cache::invalidate_readonly_conn(folder);
+    }
+
+    #[test]
+    fn read_direct_children_parallel_collects_and_sorts_all_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["zeta", "alpha", "middle", "beta", "gamma", "delta", "epsilon", "eta"] {
+            let sub = dir.path().join(name);
+            fs::create_dir(&sub).expect("mkdir");
+            fs::write(sub.join("photo.jpg"), b"fake").expect("write photo");
+        }
+        // Hidden/recycle dirs should still be skipped
+        fs::create_dir(dir.path().join(RECYCLE_BIN_DIR)).expect("mkdir bin");
+
+        let asc = read_direct_children(dir.path(), "2026", "name-asc");
+        let names: Vec<&str> = asc.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["alpha", "beta", "delta", "epsilon", "eta", "gamma", "middle", "zeta"]
+        );
+        assert!(asc.iter().all(|n| n.photo_count == 1 && n.path.starts_with("2026/")));
+
+        let desc = read_direct_children(dir.path(), "", "name-desc");
+        assert_eq!(desc.first().map(|n| n.name.as_str()), Some("zeta"));
+        assert_eq!(desc.last().map(|n| n.name.as_str()), Some("alpha"));
     }
 }

@@ -44,6 +44,87 @@ function attachChildren(node: DirectoryNode, targetPath: string, children: Direc
   };
 }
 
+function sortDirectoryNodes(nodes: DirectoryNode[], sortOrder?: DirectorySortOrder): DirectoryNode[] {
+  const copy = nodes.slice();
+  copy.sort((a, b) => {
+    switch (sortOrder) {
+      case 'name-desc':
+        return b.name.toLowerCase().localeCompare(a.name.toLowerCase());
+      case 'date-desc':
+        return b.modifiedAt - a.modifiedAt;
+      case 'date-asc':
+        return a.modifiedAt - b.modifiedAt;
+      default:
+        return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    }
+  });
+  return copy;
+}
+
+function indexTreeByPath(node: DirectoryNode, map: Map<string, DirectoryNode>) {
+  map.set(node.path, node);
+  for (const child of node.children) {
+    indexTreeByPath(child, map);
+  }
+}
+
+function mergeNodeWithPrev(
+  fresh: DirectoryNode,
+  prevMap: Map<string, DirectoryNode>,
+  sortOrder?: DirectorySortOrder
+): DirectoryNode {
+  if (fresh.children.length > 0) {
+    return {
+      ...fresh,
+      children: fresh.children.map((c) => mergeNodeWithPrev(c, prevMap, sortOrder)),
+    };
+  }
+  if (fresh.hasChildren !== false) {
+    const prevNode = prevMap.get(fresh.path);
+    if (prevNode && prevNode.children.length > 0) {
+      const mergedChildren = prevNode.children.map((c) => mergeNodeWithPrev(c, prevMap, sortOrder));
+      return {
+        ...fresh,
+        hasChildren: true,
+        children: sortDirectoryNodes(mergedChildren, sortOrder),
+      };
+    }
+  }
+  return fresh;
+}
+
+function mergeTreePreservingChildren(
+  fresh: DirectoryNode,
+  prev: DirectoryNode | null,
+  sortOrder?: DirectorySortOrder
+): DirectoryNode {
+  if (!prev) return fresh;
+  const prevMap = new Map<string, DirectoryNode>();
+  indexTreeByPath(prev, prevMap);
+  return mergeNodeWithPrev(fresh, prevMap, sortOrder);
+}
+
+function updateFolderCount(node: DirectoryNode, targetPath: string, delta: number): DirectoryNode {
+  if (node.path === targetPath) {
+    const nextCount = Math.max(0, node.photoCount + delta);
+    const nextTotal = Math.max(0, node.totalPhotoCount + delta);
+    if (nextCount === node.photoCount && nextTotal === node.totalPhotoCount) return node;
+    return { ...node, photoCount: nextCount, totalPhotoCount: nextTotal };
+  }
+  if (node.children.length === 0) return node;
+  let changed = false;
+  const nextChildren = node.children.map((c) => {
+    const updated = updateFolderCount(c, targetPath, delta);
+    if (updated !== c) changed = true;
+    return updated;
+  });
+  return changed ? { ...node, children: nextChildren } : node;
+}
+
+function deleteKey(folder: string, fileName: string): string {
+  return `${folder}\0${fileName}`;
+}
+
 function findFirstFolderWithPhotos(node: DirectoryNode): string | null {
   if (node.photoCount > 0) return node.path;
   for (const child of node.children) {
@@ -101,6 +182,23 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const initializedRef = useRef(false);
   const folderReqIdRef = useRef(0);
+  const photosRef = useRef<CachedImageRecord[]>([]);
+  const selectedIndexRef = useRef(0);
+  const deletedNamesRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    photosRef.current = photos;
+  }, [photos]);
+
+  useEffect(() => {
+    selectedIndexRef.current = selectedIndex;
+  }, [selectedIndex]);
+
+  const setSelectedIndexSync = useCallback((next: number | ((prev: number) => number)) => {
+    const resolved = typeof next === 'function' ? next(selectedIndexRef.current) : next;
+    selectedIndexRef.current = resolved;
+    setSelectedIndex(resolved);
+  }, []);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -112,9 +210,9 @@ export default function App() {
     }, 2100);
   }, []);
 
-  const refreshTree = useCallback(async (sort?: DirectorySortOrder) => {
+  const refreshTree = useCallback(async (sort?: DirectorySortOrder, preserveExpanded = true) => {
     const res = await api.getTree(sort);
-    setTreeRoot(res.root);
+    setTreeRoot((prev) => (preserveExpanded ? mergeTreePreservingChildren(res.root, prev, sort) : res.root));
     setRecycleBinCount(res.recycleBinCount);
     return res.root;
   }, []);
@@ -136,21 +234,30 @@ export default function App() {
       try {
         const res = await api.getFolderPhotos(folder, filter);
         if (reqId !== folderReqIdRef.current) return;
-        setPhotos(res.photos);
-        setTotalInFolder(res.totalInFolder);
+        const visiblePhotos = res.photos.filter(
+          (p) => !deletedNamesRef.current.has(deleteKey(folder, p.fileName))
+        );
+        const hiddenCount = res.photos.length - visiblePhotos.length;
+        const nextIndex = focusFileName
+          ? Math.max(0, visiblePhotos.findIndex((p) => p.fileName === focusFileName))
+          : visiblePhotos.length === 0
+          ? 0
+          : Math.min(selectedIndexRef.current, visiblePhotos.length - 1);
+        photosRef.current = visiblePhotos;
+        selectedIndexRef.current = nextIndex;
+        setPhotos(visiblePhotos);
+        setTotalInFolder(Math.max(0, res.totalInFolder - hiddenCount));
         setDbSizeBytes(res.dbSizeBytes);
-        if (focusFileName) {
-          const idx = res.photos.findIndex((p) => p.fileName === focusFileName);
-          setSelectedIndex(idx >= 0 ? idx : 0);
-        } else {
-          setSelectedIndex((prev) => (res.photos.length === 0 ? 0 : Math.min(prev, res.photos.length - 1)));
-        }
+        setSelectedIndex(nextIndex);
       } catch (err) {
         if (reqId !== folderReqIdRef.current) return;
         const msg = err instanceof Error ? err.message : 'Unable to load folder';
+        photosRef.current = [];
+        selectedIndexRef.current = 0;
         setPhotos([]);
         setTotalInFolder(0);
         setDbSizeBytes(0);
+        setSelectedIndex(0);
         setFolderError(msg);
         showToast(msg);
       } finally {
@@ -283,23 +390,46 @@ export default function App() {
         .getFolderPhotos(targetFolder, targetFilter)
         .then((res) => {
           if (!active || reqId !== folderReqIdRef.current) return;
+          const visiblePhotos = res.photos.filter(
+            (p) => !deletedNamesRef.current.has(deleteKey(targetFolder, p.fileName))
+          );
+          const hiddenCount = res.photos.length - visiblePhotos.length;
           setDbSizeBytes((prev) => (prev === res.dbSizeBytes ? prev : res.dbSizeBytes));
-          setTotalInFolder((prev) => (prev === res.totalInFolder ? prev : res.totalInFolder));
-          setPhotos((prev) => {
-            if (prev.length !== res.photos.length) return res.photos;
-            let changed = false;
+          setTotalInFolder((prev) => {
+            const nextTotal = Math.max(0, res.totalInFolder - hiddenCount);
+            return prev === nextTotal ? prev : nextTotal;
+          });
+          const prev = photosRef.current;
+          let changed = prev.length !== visiblePhotos.length;
+          if (!changed) {
             for (let i = 0; i < prev.length; i++) {
               if (
-                prev[i].fileName !== res.photos[i].fileName ||
-                prev[i].updatedAt !== res.photos[i].updatedAt ||
-                prev[i].cacheMaxEdge !== res.photos[i].cacheMaxEdge
+                prev[i].fileName !== visiblePhotos[i].fileName ||
+                prev[i].updatedAt !== visiblePhotos[i].updatedAt ||
+                prev[i].cacheMaxEdge !== visiblePhotos[i].cacheMaxEdge
               ) {
                 changed = true;
                 break;
               }
             }
-            return changed ? res.photos : prev;
-          });
+          }
+          if (!changed) return;
+          const curName = prev[selectedIndexRef.current]?.fileName;
+          photosRef.current = visiblePhotos;
+          setPhotos(visiblePhotos);
+          if (curName) {
+            const keptIdx = visiblePhotos.findIndex((p) => p.fileName === curName);
+            const nextIdx =
+              keptIdx >= 0
+                ? keptIdx
+                : visiblePhotos.length === 0
+                ? 0
+                : Math.min(selectedIndexRef.current, visiblePhotos.length - 1);
+            if (nextIdx !== selectedIndexRef.current) {
+              selectedIndexRef.current = nextIdx;
+              setSelectedIndex(nextIdx);
+            }
+          }
         })
         .catch(() => {});
     };
@@ -342,10 +472,10 @@ export default function App() {
       clearImageDataCache();
       setIsRecycleBinSelected(false);
       setSelectedFolder(folderPath);
-      setSelectedIndex(0);
+      setSelectedIndexSync(0);
       loadFolder(folderPath, ratingFilter);
     },
-    [loadFolder, ratingFilter]
+    [loadFolder, ratingFilter, setSelectedIndexSync]
   );
 
   const handleSelectRecycleBin = useCallback(() => {
@@ -419,12 +549,12 @@ export default function App() {
       }
       const nextSerialized = serializeRatingFilter(nextSelected);
       setSelectedRatings(nextSelected);
-      setSelectedIndex(0);
+      setSelectedIndexSync(0);
       if (!isRecycleBinSelected) {
         loadFolder(selectedFolder, nextSerialized);
       }
     },
-    [selectedRatings, isRecycleBinSelected, selectedFolder, loadFolder]
+    [selectedRatings, isRecycleBinSelected, selectedFolder, loadFolder, setSelectedIndexSync]
   );
 
   const handleBulkRateConfirm = useCallback(
@@ -451,33 +581,36 @@ export default function App() {
 
   const handleRatePhoto = useCallback(
     async (index: number, rating: number, advanceInViewer: boolean) => {
-      const target = photos[index];
+      const curPhotos = photosRef.current;
+      const target = curPhotos[index];
       if (!target) return;
 
       // Optimistic local state update so rapid keyboard triage stays instantaneous
-      setPhotos((prev) =>
-        prev.map((p, i) =>
-          i === index
-            ? {
-                ...p,
-                rating,
-                exif: { ...p.exif, rating, exifRating: rating, xmpRating: rating },
-              }
-            : p
-        )
+      const nextPhotos = curPhotos.map((p, i) =>
+        i === index
+          ? {
+              ...p,
+              rating,
+              exif: { ...p.exif, rating, exifRating: rating, xmpRating: rating },
+            }
+          : p
       );
+      photosRef.current = nextPhotos;
+      setPhotos(nextPhotos);
 
-      if (advanceInViewer && viewMode === 'viewer' && index < photos.length - 1) {
-        setSelectedIndex(index + 1);
+      if (advanceInViewer && viewMode === 'viewer' && index < curPhotos.length - 1) {
+        setSelectedIndexSync(index + 1);
       }
 
       try {
         const res = await api.ratePhoto(selectedFolder, target.fileName, rating);
-        setPhotos((prev) =>
-          prev.map((p) =>
+        setPhotos((prev) => {
+          const updated = prev.map((p) =>
             p.fileName === target.fileName ? { ...p, rating: res.exif.rating, exif: res.exif } : p
-          )
-        );
+          );
+          photosRef.current = updated;
+          return updated;
+        });
         setUndoCount((c) => c + 1);
         showToast(
           rating === 0
@@ -492,30 +625,46 @@ export default function App() {
         await loadFolder(selectedFolder, ratingFilter, target.fileName);
       }
     },
-    [photos, selectedFolder, viewMode, ratingFilter, loadFolder, showToast]
+    [selectedFolder, viewMode, ratingFilter, loadFolder, showToast, setSelectedIndexSync]
   );
 
   const handleDeleteCurrent = useCallback(async () => {
-    const target = photos[selectedIndex];
+    const curPhotos = photosRef.current;
+    const removedIndex = selectedIndexRef.current;
+    const target = curPhotos[removedIndex];
     if (!target || isRecycleBinSelected) return;
 
-    const removedIndex = selectedIndex;
-    const nextPhotos = photos.filter((_, i) => i !== removedIndex);
+    const activeFolder = selectedFolder;
+    const key = deleteKey(activeFolder, target.fileName);
+    const nextPhotos = curPhotos.filter((p) => p.fileName !== target.fileName);
+    // Never jump backwards when deleting — always stay at the same slot (the next image)
+    // or clamp to the new final image if deleting the last item in the sequence.
+    const nextIndex = nextPhotos.length === 0 ? 0 : Math.min(removedIndex, nextPhotos.length - 1);
+
+    // Synchronously update refs and bump folderReqIdRef so rapid Delete presses and
+    // in-flight silent background refreshes can never go backwards or resurrect deleted photos.
+    deletedNamesRef.current.add(key);
+    folderReqIdRef.current += 1;
+    photosRef.current = nextPhotos;
+    selectedIndexRef.current = nextIndex;
+
     setPhotos(nextPhotos);
     setTotalInFolder((t) => Math.max(0, t - 1));
-    setSelectedIndex(nextPhotos.length === 0 ? 0 : Math.min(removedIndex, nextPhotos.length - 1));
+    setSelectedIndex(nextIndex);
+    setTreeRoot((prev) => (prev ? updateFolderCount(prev, activeFolder, -1) : prev));
 
     try {
-      await api.deletePhoto(selectedFolder, target.fileName);
+      await api.deletePhoto(activeFolder, target.fileName);
       setUndoCount((c) => c + 1);
       setRecycleBinCount((c) => c + 1);
       showToast(`Moved ${target.fileName} to .recycle_bin — press Backspace to undo`);
-      await refreshTree(config.dirSortOrder);
     } catch (err) {
+      deletedNamesRef.current.delete(key);
+      setTreeRoot((prev) => (prev ? updateFolderCount(prev, activeFolder, 1) : prev));
       showToast(err instanceof Error ? err.message : 'Failed to delete photo');
-      await loadFolder(selectedFolder, ratingFilter, target.fileName);
+      await loadFolder(activeFolder, ratingFilter, target.fileName);
     }
-  }, [photos, selectedIndex, isRecycleBinSelected, selectedFolder, config.dirSortOrder, ratingFilter, refreshTree, loadFolder, showToast]);
+  }, [isRecycleBinSelected, selectedFolder, ratingFilter, loadFolder, showToast]);
 
   const handleUndo = useCallback(async () => {
     try {
@@ -527,6 +676,9 @@ export default function App() {
       }
       setUndoCount(res.remainingUndo ?? 0);
       const targetFolder = res.folder ?? selectedFolder;
+      if (res.fileName) {
+        deletedNamesRef.current.delete(deleteKey(targetFolder, res.fileName));
+      }
       setIsRecycleBinSelected(false);
       setSelectedFolder(targetFolder);
       setSelectedRatings([]);
@@ -559,6 +711,9 @@ export default function App() {
       void (async () => {
         try {
           if (pathChanged) {
+            deletedNamesRef.current.clear();
+            photosRef.current = [];
+            selectedIndexRef.current = 0;
             setLoadingPhotos(true);
             setPhotos([]);
             setTotalInFolder(0);
@@ -568,7 +723,7 @@ export default function App() {
             setSelectedIndex(0);
             setExpandedPaths(new Set(['']));
           }
-          const root = await refreshTree(saved.dirSortOrder);
+          const root = await refreshTree(saved.dirSortOrder, !pathChanged);
           if (pathChanged) {
             const target = findFirstFolderWithPhotos(root) ?? '';
             setSelectedFolder(target);
@@ -606,24 +761,27 @@ export default function App() {
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (isRecycleBinSelected) return;
 
+      const curPhotos = photosRef.current;
+      const curIdx = selectedIndexRef.current;
+
       if (e.key >= '1' && e.key <= '5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (photos[selectedIndex]) {
+        if (curPhotos[curIdx]) {
           e.preventDefault();
-          handleRatePhoto(selectedIndex, Number(e.key), true);
+          handleRatePhoto(curIdx, Number(e.key), true);
         }
         return;
       }
 
       if (e.key === '0' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (photos[selectedIndex]) {
+        if (curPhotos[curIdx]) {
           e.preventDefault();
-          handleRatePhoto(selectedIndex, 0, false);
+          handleRatePhoto(curIdx, 0, false);
         }
         return;
       }
 
       if (e.key === 'Delete') {
-        if (photos[selectedIndex]) {
+        if (curPhotos[curIdx]) {
           e.preventDefault();
           handleDeleteCurrent();
         }
@@ -638,17 +796,17 @@ export default function App() {
 
       if (e.key === 'ArrowRight') {
         e.preventDefault();
-        setSelectedIndex((prev) => Math.min(Math.max(0, photos.length - 1), prev + 1));
+        setSelectedIndexSync((prev) => Math.min(Math.max(0, photosRef.current.length - 1), prev + 1));
         return;
       }
 
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        setSelectedIndex((prev) => Math.max(0, prev - 1));
+        setSelectedIndexSync((prev) => Math.max(0, prev - 1));
         return;
       }
 
-      if (e.key === 'Enter' && viewMode === 'grid' && photos[selectedIndex]) {
+      if (e.key === 'Enter' && viewMode === 'grid' && curPhotos[curIdx]) {
         e.preventDefault();
         setViewMode('viewer');
         return;
@@ -660,7 +818,7 @@ export default function App() {
         return;
       }
 
-      if ((e.key === 'v' || e.key === 'V') && !e.ctrlKey && !e.metaKey && photos.length > 0) {
+      if ((e.key === 'v' || e.key === 'V') && !e.ctrlKey && !e.metaKey && curPhotos.length > 0) {
         e.preventDefault();
         setViewMode('viewer');
         return;
@@ -686,12 +844,11 @@ export default function App() {
     bulkRateBusy,
     renameOpen,
     isRecycleBinSelected,
-    photos,
-    selectedIndex,
     viewMode,
     handleRatePhoto,
     handleDeleteCurrent,
     handleUndo,
+    setSelectedIndexSync,
   ]);
 
   const cycleTheme = () => {
@@ -929,6 +1086,7 @@ export default function App() {
               onRestore={async (recycleId) => {
                 try {
                   const restored = await api.restoreRecycleBinItem(recycleId);
+                  deletedNamesRef.current.delete(deleteKey(restored.folder, restored.fileName));
                   await Promise.all([loadRecycleBin(), refreshTree(config.dirSortOrder), refreshUndoCount()]);
                   showToast(`Restored ${restored.fileName} to ${restored.folder || 'Library Root'}`);
                 } catch (err) {
@@ -964,9 +1122,9 @@ export default function App() {
               canUndo={undoCount > 0}
               viewMaxEdge={config.viewMaxEdge}
               onToggleExif={() => setShowExif((s) => !s)}
-              onPrev={() => setSelectedIndex((prev) => Math.max(0, prev - 1))}
-              onNext={() => setSelectedIndex((prev) => Math.min(Math.max(0, photos.length - 1), prev + 1))}
-              onRate={(r) => handleRatePhoto(selectedIndex, r, true)}
+              onPrev={() => setSelectedIndexSync((prev) => Math.max(0, prev - 1))}
+              onNext={() => setSelectedIndexSync((prev) => Math.min(Math.max(0, photosRef.current.length - 1), prev + 1))}
+              onRate={(r) => handleRatePhoto(selectedIndexRef.current, r, true)}
               onDelete={handleDeleteCurrent}
               onUndo={handleUndo}
               onBackToGrid={() => setViewMode('grid')}
@@ -983,9 +1141,9 @@ export default function App() {
                 ratingFilter={ratingFilter}
                 totalInFolder={totalInFolder}
                 cacheVersion={cacheVersion}
-                onSelectIndex={setSelectedIndex}
+                onSelectIndex={setSelectedIndexSync}
                 onOpenViewer={(idx) => {
-                  setSelectedIndex(idx);
+                  setSelectedIndexSync(idx);
                   setViewMode('viewer');
                 }}
                 onRatePhoto={(idx, r) => handleRatePhoto(idx, r, false)}
@@ -1054,6 +1212,7 @@ export default function App() {
           setConfig(saved);
         }}
         onRenameComplete={(res) => {
+          deletedNamesRef.current.clear();
           clearImageDataCache();
           setCacheVersion((v) => v + 1);
           void refreshTree(config.dirSortOrder);
