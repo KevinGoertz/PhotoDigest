@@ -1977,7 +1977,7 @@ pub async fn get_repo_info() -> Result<Vec<RepoFileInfo>, String> {
 
 fn reconcile_cache_after_rename(
     dir: &Path,
-    _rel: &str,
+    rel: &str,
     recursive: bool,
     folders_reconciled: &mut usize,
     rows_pruned: &mut usize,

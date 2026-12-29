@@ -18,7 +18,7 @@
 use crate::exif::{read_exif_metadata_from_bytes, ExifMetadata};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ExtendedColorType, ImageEncoder};
+use image::{DynamicImage, ExtendedColorType};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -1159,7 +1159,7 @@ pub fn open_folder_into_memory(
         read_cache_header_and_thumbs(dir_path)
     };
 
-    let (mut state, view_stream_job, index_jobs) = if let Some(partial) = loaded_opt {
+    let (state, view_stream_job, index_jobs) = if let Some(partial) = loaded_opt {
         let mut by_name: HashMap<String, FolderEntry> = partial
             .entries
             .into_iter()
