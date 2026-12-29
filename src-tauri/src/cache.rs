@@ -1153,11 +1153,7 @@ pub fn open_folder_into_memory(
     let generation = ACTIVE_FOLDER_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let disk_entries = list_image_entries_fast(dir_path);
 
-    let loaded_opt = if force_reload {
-        None
-    } else {
-        read_cache_header_and_thumbs(dir_path)
-    };
+    let loaded_opt = read_cache_header_and_thumbs(dir_path);
 
     let (state, view_stream_job, index_jobs) = if let Some(partial) = loaded_opt {
         let mut by_name: HashMap<String, FolderEntry> = partial
