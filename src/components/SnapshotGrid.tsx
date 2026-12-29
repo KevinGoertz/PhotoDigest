@@ -141,32 +141,52 @@ export function SnapshotGrid({
             }`}
           >
             <div className="aspect-[4/3] bg-[var(--bg-subtle)] overflow-hidden relative flex items-center justify-center">
-              <PhotoImage
-                folder={folder}
-                fileName={photo.fileName}
-                variant="small"
-                cacheKey={cacheVersion + photo.modifiedAt}
-                fileSize={photo.fileSize}
-                modifiedAt={photo.modifiedAt}
-                alt={photo.fileName}
-                loading="lazy"
-                onMetaLoaded={
-                  onPhotoMetaLoaded
-                    ? (meta) => onPhotoMetaLoaded(photo.fileName, meta)
-                    : undefined
-                }
-                className="w-full h-full object-cover transition-transform duration-150 group-hover:scale-[1.015]"
-              />
+              {photo.hasThumb === false ? (
+                <div
+                  className="w-full h-full bg-[var(--bg-subtle)] flex items-center justify-center text-[var(--text-muted)]/30"
+                  aria-label={`Preparing thumbnail for ${photo.pendingFileName ?? photo.fileName}`}
+                >
+                  <ImageIcon className="w-6 h-6" strokeWidth={1.5} />
+                </div>
+              ) : (
+                <PhotoImage
+                  folder={folder}
+                  fileName={photo.fileName}
+                  variant="small"
+                  cacheKey={cacheVersion + photo.modifiedAt}
+                  fileSize={photo.fileSize}
+                  modifiedAt={photo.modifiedAt}
+                  alt={photo.pendingFileName ?? photo.fileName}
+                  loading="lazy"
+                  onMetaLoaded={
+                    onPhotoMetaLoaded
+                      ? (meta) => onPhotoMetaLoaded(photo.fileName, meta)
+                      : undefined
+                  }
+                  className="w-full h-full object-cover transition-transform duration-150 group-hover:scale-[1.015]"
+                />
+              )}
             </div>
 
             <div className="px-3 py-2.5 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span
                   className="font-mono text-[12px] text-[var(--text-primary)] truncate"
-                  title={photo.fileName}
+                  title={
+                    photo.pendingFileName
+                      ? `Pending rename: ${photo.fileName} → ${photo.pendingFileName}`
+                      : photo.fileName
+                  }
                 >
-                  {photo.fileName}
+                  {photo.pendingFileName ?? photo.fileName}
                 </span>
+                {(photo.pendingRating !== undefined || photo.pendingFileName !== undefined) && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                    title="Pending staged changes — click Apply Changes to write to disk"
+                    aria-label="Pending changes"
+                  />
+                )}
               </div>
 
               <div className="flex items-center justify-between gap-2">

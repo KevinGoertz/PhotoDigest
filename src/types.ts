@@ -30,15 +30,21 @@ export interface ExifMetadata {
 
 export interface CachedImageRecord {
   fileName: string;
+  pendingFileName?: string;
   fileSize: number;
   modifiedAt: number;
   rating: number;
+  committedRating?: number;
+  pendingRating?: number;
+  pendingDelete?: boolean;
   width: number;
   height: number;
   dateTaken: string;
   exif: ExifMetadata;
   cacheMaxEdge: number;
   updatedAt: number;
+  hasThumb?: boolean;
+  hasView?: boolean;
 }
 
 export interface DirectoryNode {
@@ -64,11 +70,12 @@ export interface RecycleBinEntry {
 
 export interface UndoAction {
   id: string;
-  type: 'rate' | 'delete';
+  type: 'rate' | 'delete' | 'rename';
   folder: string;
   fileName: string;
   previousRating: number;
   newRating?: number;
+  previousName?: string;
   recycleId?: string;
   timestamp: number;
 }
@@ -122,4 +129,34 @@ export interface RenameResult {
   stdout: string;
   foldersReconciled: number;
   rowsPruned: number;
+}
+
+export interface FolderPhotosResult {
+  folder: string;
+  photos: CachedImageRecord[];
+  totalInFolder: number;
+  dbSizeBytes: number;
+  rebuiltCount: number;
+  cacheMaxEdge: number;
+  indexing?: boolean;
+  viewsLoaded?: boolean;
+  pendingCount?: number;
+  pendingDeleteCount?: number;
+  pendingRatingCount?: number;
+  pendingRenameCount?: number;
+  cachedCount?: number;
+}
+
+export interface RenamePhotoResult {
+  record: CachedImageRecord;
+  previousName: string;
+  undoAction: UndoAction;
+}
+
+export interface ApplyChangesResult {
+  ratingsApplied: number;
+  renamesApplied: number;
+  deletesApplied: number;
+  failedCount: number;
+  errors: string[];
 }

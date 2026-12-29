@@ -149,7 +149,7 @@ export function RenameModal({
             />
             <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
               PhotoDigest runs your script with the target directory path as its argument (no shell),
-              then reconciles <span className="font-mono">image_cache.db</span> to drop old filenames.
+              then reconciles <span className="font-mono">photodigest.cache</span> to drop old filenames.
               Share your Python script anytime if you&apos;d like it ported directly into PhotoDigest.
             </p>
           </div>

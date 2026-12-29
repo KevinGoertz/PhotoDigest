@@ -1,9 +1,11 @@
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
   Grid,
   ImageOff,
   Info,
+  Pencil,
   Trash2,
   Undo2,
   X,
@@ -26,6 +28,7 @@ interface ImageViewerProps {
   onPrev: () => void;
   onNext: () => void;
   onRate: (rating: number) => void;
+  onRename?: (fileName: string, newFileName: string) => Promise<void> | void;
   onDelete: () => void;
   onUndo: () => void;
   onBackToGrid: () => void;
@@ -51,6 +54,7 @@ export function ImageViewer({
   onPrev,
   onNext,
   onRate,
+  onRename,
   onDelete,
   onUndo,
   onBackToGrid,
@@ -77,6 +81,13 @@ export function ImageViewer({
   const [loadedKey, setLoadedKey] = useState<string>('');
   const [loadingSlow, setLoadingSlow] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
+
+  useEffect(() => {
+    setEditingName(false);
+  }, [photoFileName]);
 
   const photosRef = useRef(photos);
   photosRef.current = photos;
@@ -337,9 +348,92 @@ export function ImageViewer({
               {currentIndex + 1} / {photos.length}
             </span>
             <span className="text-neutral-600" aria-hidden="true">·</span>
-            <span className="font-mono text-xs text-neutral-100 truncate max-w-[260px]" title={photo.fileName}>
-              {photo.fileName}
-            </span>
+            {editingName && onRename ? (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const nextName = nameDraft.trim();
+                  if (!nextName || nextName === (photo.pendingFileName ?? photo.fileName)) {
+                    setEditingName(false);
+                    return;
+                  }
+                  setRenamingBusy(true);
+                  try {
+                    await onRename(photo.fileName, nextName);
+                    setEditingName(false);
+                  } catch {
+                    // toast shown by parent
+                  } finally {
+                    setRenamingBusy(false);
+                  }
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={nameDraft}
+                  disabled={renamingBusy}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.stopPropagation();
+                      setEditingName(false);
+                    }
+                  }}
+                  aria-label="New file name"
+                  className="font-mono text-xs px-2 py-1 rounded bg-white/10 border border-white/20 text-white focus:outline-none focus:ring-1 focus:ring-[var(--accent)] w-52"
+                />
+                <button
+                  type="submit"
+                  disabled={renamingBusy}
+                  className="p-1 rounded bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                  title="Stage rename"
+                >
+                  <Check className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingName(false)}
+                  className="p-1 rounded text-neutral-400 hover:text-white hover:bg-white/10"
+                  title="Cancel rename"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </form>
+            ) : (
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span
+                  className="font-mono text-xs text-neutral-100 truncate max-w-[260px]"
+                  title={
+                    photo.pendingFileName
+                      ? `Pending rename: ${photo.fileName} → ${photo.pendingFileName}`
+                      : photo.fileName
+                  }
+                >
+                  {photo.pendingFileName ?? photo.fileName}
+                </span>
+                {(photo.pendingRating !== undefined || photo.pendingFileName !== undefined) && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                    title="Pending staged changes — click Apply Changes to save to disk"
+                  />
+                )}
+                {onRename && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNameDraft(photo.pendingFileName ?? photo.fileName);
+                      setEditingName(true);
+                    }}
+                    title="Stage filename rename"
+                    className="p-1 rounded text-neutral-400 hover:text-white hover:bg-white/10 transition-colors shrink-0"
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
             <span className="hidden md:inline text-neutral-600" aria-hidden="true">·</span>
             <span className="hidden md:inline font-mono text-[11px] text-neutral-400 tabular-nums whitespace-nowrap shrink-0">
               {photo.width > 0 ? `${photo.width}×${photo.height}` : formatFileSize(photo.fileSize)}
@@ -433,7 +527,12 @@ export function ImageViewer({
               <dl className="space-y-1.5">
                 <div className="flex justify-between gap-2">
                   <dt className="text-neutral-500">Name</dt>
-                  <dd className="font-mono text-neutral-200 truncate text-right" title={photo.fileName}>{photo.fileName}</dd>
+                  <dd
+                    className="font-mono text-neutral-200 truncate text-right"
+                    title={photo.pendingFileName ? `${photo.fileName} → ${photo.pendingFileName}` : photo.fileName}
+                  >
+                    {photo.pendingFileName ?? photo.fileName}
+                  </dd>
                 </div>
                 <div className="flex justify-between gap-2">
                   <dt className="text-neutral-500">Dimensions</dt>
@@ -499,11 +598,11 @@ export function ImageViewer({
             </section>
 
             <section className="space-y-2 pt-4 border-t border-white/10">
-              <h4 className="text-[11px] font-semibold text-neutral-400">SQLite Disk Cache</h4>
+              <h4 className="text-[11px] font-semibold text-neutral-400">Binary Disk Cache</h4>
               <dl className="space-y-1.5">
                 <div className="flex justify-between gap-2">
                   <dt className="text-neutral-500">Cache File</dt>
-                  <dd className="font-mono text-neutral-200">image_cache.db</dd>
+                  <dd className="font-mono text-neutral-200">photodigest.cache</dd>
                 </div>
                 <div className="flex justify-between gap-2">
                   <dt className="text-neutral-500">Preview Edge</dt>
@@ -511,7 +610,7 @@ export function ImageViewer({
                 </div>
                 <div className="flex justify-between gap-2">
                   <dt className="text-neutral-500">Synced</dt>
-                  <dd className="font-mono text-neutral-200 text-right">{formatDateShort(photo.updatedAt)}</dd>
+                  <dd className="font-mono text-neutral-200 text-right">{photo.updatedAt > 0 ? formatDateShort(photo.updatedAt) : 'Pending'}</dd>
                 </div>
               </dl>
             </section>

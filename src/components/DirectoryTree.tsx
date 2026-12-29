@@ -88,7 +88,7 @@ export function DirectoryTree({
           {node.hasCacheDb && node.photoCount > 0 && (
             <Database
               className="w-3 h-3 shrink-0 opacity-45"
-              aria-label="image_cache.db ready"
+              aria-label="photodigest.cache ready"
             />
           )}
 

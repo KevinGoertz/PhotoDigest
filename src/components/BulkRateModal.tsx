@@ -119,9 +119,9 @@ export function BulkRateModal({
           </div>
 
           <div className="px-3 py-2 rounded-md bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[11px] text-[var(--text-secondary)] leading-relaxed">
-            This writes EXIF &amp; XMP star ratings directly into all {matchedCount} matching image
-            file{matchedCount === 1 ? '' : 's'} and updates <span className="font-mono">image_cache.db</span>.
-            Bulk edits are not added to the single-photo Backspace undo stack.
+            This sets the star rating on all {matchedCount} matching photo{matchedCount === 1 ? '' : 's'} in
+            memory immediately. Click <span className="font-medium text-[var(--text-primary)]">Apply Changes</span>{' '}
+            to write EXIF &amp; XMP tags and save <span className="font-mono">photodigest.cache</span> to disk.
           </div>
         </div>
 

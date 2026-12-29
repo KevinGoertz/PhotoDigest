@@ -37,7 +37,7 @@ const RESOLUTION_PRESETS = [
 const SHORTCUTS = [
   { keys: '1 – 5', action: 'Set EXIF/XMP star rating (1–5) and advance to next photo' },
   { keys: '0', action: 'Clear rating (0 stars) on current photo' },
-  { keys: 'Delete', action: 'Move photo to .recycle_bin, update image_cache.db, and advance' },
+  { keys: 'Delete', action: 'Stage photo for deletion (Apply Changes moves it to .recycle_bin) and advance' },
   { keys: 'Backspace', action: 'Undo last rating change or undelete from .recycle_bin and jump back' },
   { keys: '← / →', action: 'Move to previous or next photo' },
   { keys: '↑ / ↓', action: 'Navigate rows in Snapshot Grid view' },
@@ -235,7 +235,7 @@ export function SettingsModal({
                   )}
                 </div>
                 <p className="text-xs text-[var(--text-muted)]">
-                  PhotoDigest automatically creates <span className="font-mono">.recycle_bin/</span> at the root and an <span className="font-mono">image_cache.db</span> file inside each folder.
+                  PhotoDigest automatically creates <span className="font-mono">.recycle_bin/</span> at the root and a binary <span className="font-mono">photodigest.cache</span> file inside each folder.
                 </p>
               </div>
 
@@ -396,10 +396,10 @@ export function SettingsModal({
                 <div>
                   <div className="text-sm font-medium text-[var(--text-primary)] flex items-center gap-2">
                     <Database className="w-4 h-4 text-[var(--text-muted)]" />
-                    Per-Directory SQLite Cache (<span className="font-mono text-xs">image_cache.db</span>)
+                    Per-Directory Binary Cache (<span className="font-mono text-xs">photodigest.cache</span>)
                   </div>
                   <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-                    Thumbnails build lazily per folder as you browse · {formatFileSize(totalDbBytes)} shown · target {config.viewMaxEdge}px preview
+                    Active folder runs entirely in memory · {formatFileSize(totalDbBytes)} shown · target {config.viewMaxEdge}px preview
                   </p>
                 </div>
 
@@ -564,7 +564,7 @@ export function SettingsModal({
                   className="w-full px-3 py-2 text-xs font-mono rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
                 />
                 <p className="text-xs text-[var(--text-muted)]">
-                  In the native Windows Tauri 2 build, PhotoDigest stores this path to launch your existing bulk rename script against the active folder and automatically reconcile <span className="font-mono">image_cache.db</span> afterward.
+                  In the native Windows Tauri 2 build, PhotoDigest stores this path to launch your existing bulk rename script against the active folder and automatically reconcile <span className="font-mono">photodigest.cache</span> afterward.
                 </p>
               </div>
 
@@ -578,7 +578,7 @@ export function SettingsModal({
                 <div className="space-y-1">
                   <div className="font-semibold text-[var(--text-primary)]">Archive Mirroring</div>
                   <p className="text-[var(--text-secondary)] leading-relaxed">
-                    Planned incremental backup engine skipping <span className="font-mono">.recycle_bin/</span> with optional <span className="font-mono">image_cache.db</span> exclusion.
+                    Planned incremental backup engine skipping <span className="font-mono">.recycle_bin/</span> with optional <span className="font-mono">photodigest.cache</span> exclusion.
                   </p>
                 </div>
                 <div className="space-y-1">

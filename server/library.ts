@@ -61,11 +61,12 @@ export interface RecycleBinEntry {
 
 export interface UndoAction {
   id: string;
-  type: 'rate' | 'delete';
+  type: 'rate' | 'delete' | 'rename';
   folder: string;
   fileName: string;
   previousRating: number;
   newRating?: number;
+  previousName?: string;
   recycleId?: string;
   timestamp: number;
 }
@@ -652,6 +653,57 @@ export async function bulkRatePhotos(
   return { updatedCount, failedCount, rating: clamped };
 }
 
+export async function renamePhoto(
+  relativeFolder: string,
+  fileName: string,
+  newFileName: string
+): Promise<{ record: CachedImageRecord; previousName: string; undoAction: UndoAction }> {
+  const cfg = loadConfig();
+  const { absDir, absFile, relPosix } = resolveSafeFile(cfg.libraryPath, relativeFolder, fileName);
+  const trimmed = newFileName.trim();
+  if (!trimmed || trimmed.includes('/') || trimmed.includes('\\') || trimmed.startsWith('.')) {
+    throw new Error('Invalid file name');
+  }
+  const ext = path.extname(trimmed).toLowerCase();
+  if (!['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) {
+    throw new Error('File name must keep a supported extension (.jpg, .png, or .webp)');
+  }
+  if (!fs.existsSync(absFile)) {
+    throw new Error(`File not found: ${fileName}`);
+  }
+  const dest = path.join(absDir, trimmed);
+  if (trimmed.toLowerCase() !== fileName.toLowerCase() && fs.existsSync(dest)) {
+    throw new Error(`Another photo already uses the name '${trimmed}'`);
+  }
+  fs.renameSync(absFile, dest);
+  await removeCacheEntry(absDir, relPosix || '/', fileName);
+  const { records } = await syncDirectoryCache(absDir, relPosix || '/', cfg.viewMaxEdge, cfg.thumbQuality);
+  const record = records.find((r) => r.fileName === trimmed);
+  if (!record) {
+    throw new Error('Renamed photo could not be indexed');
+  }
+  const undoAction = pushUndoAction({
+    type: 'rename',
+    folder: relPosix,
+    fileName: trimmed,
+    previousRating: record.rating,
+    previousName: fileName,
+  });
+  return { record, previousName: fileName, undoAction };
+}
+
+export async function applyPendingChanges(
+  relativeFolder: string
+): Promise<{ ratingsApplied: number; renamesApplied: number; deletesApplied: number; failedCount: number; errors: string[] }> {
+  const cfg = loadConfig();
+  const { absPath, relPosix } = resolveSafeFolder(cfg.libraryPath, relativeFolder);
+  if (!fs.existsSync(absPath) || !fs.statSync(absPath).isDirectory()) {
+    throw new Error(`Folder not found: ${relativeFolder}`);
+  }
+  await syncDirectoryCache(absPath, relPosix || '/', cfg.viewMaxEdge, cfg.thumbQuality);
+  return { ratingsApplied: 0, renamesApplied: 0, deletesApplied: 0, failedCount: 0, errors: [] };
+}
+
 export async function runPythonBulkRename(
   scope: 'folder' | 'library',
   relativeFolder: string = ''
@@ -970,7 +1022,7 @@ export function getRepositoryFileSummary(): Array<{ path: string; description: s
     { path: 'README.md', description: 'Project overview, shortcuts, Windows build & EXIF compatibility' },
     { path: 'CONTRIBUTING.md', description: 'Contributor guide, architecture notes & PR checklist' },
     { path: 'src-tauri/tauri.conf.json', description: 'Tauri 2 Windows NSIS / MSI installer configuration' },
-    { path: 'src-tauri/src/commands.rs', description: 'Native Rust backend blueprint (SQLite, EXIF/XMP, Recycle Bin)' },
+    { path: 'src-tauri/src/commands.rs', description: 'Native Rust backend (binary photodigest.cache, staged edits + Apply Changes, EXIF/XMP, Recycle Bin)' },
   ];
 
   return files.map((f) => {

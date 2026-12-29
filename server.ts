@@ -10,6 +10,7 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import {
   DirectorySortOrder,
+  applyPendingChanges,
   bulkRatePhotos,
   deletePhotoToRecycleBin,
   deleteRecycleBinItemPermanently,
@@ -27,6 +28,7 @@ import {
   loadUndoStack,
   ratePhoto,
   rebuildCache,
+  renamePhoto,
   restoreFromRecycleBin,
   runPythonBulkRename,
   saveConfig,
@@ -143,6 +145,32 @@ async function startServer(): Promise<void> {
         typeof ratingFilter === 'string' ? ratingFilter : 'all',
         rating
       );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  // Rename single photo (preview mode applies immediately)
+  app.post('/api/photo/rename', async (req: Request, res: Response) => {
+    try {
+      const { folder, fileName, newFileName } = req.body ?? {};
+      if (typeof fileName !== 'string' || typeof newFileName !== 'string') {
+        res.status(400).json({ error: 'fileName and newFileName are required' });
+        return;
+      }
+      const result = await renamePhoto(typeof folder === 'string' ? folder : '', fileName, newFileName);
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 400);
+    }
+  });
+
+  // Apply pending changes (in preview mode, ensures folder cache is synced)
+  app.post('/api/folder/apply-changes', async (req: Request, res: Response) => {
+    try {
+      const { folder } = req.body ?? {};
+      const result = await applyPendingChanges(typeof folder === 'string' ? folder : '');
       res.json(result);
     } catch (err) {
       sendError(res, err, 400);

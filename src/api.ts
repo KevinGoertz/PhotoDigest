@@ -1,5 +1,6 @@
 import {
   AppConfig,
+  ApplyChangesResult,
   BackgroundScanStatus,
   BulkRateResult,
   CachedImageRecord,
@@ -7,9 +8,11 @@ import {
   DirectoryNode,
   DirectorySortOrder,
   ExifMetadata,
+  FolderPhotosResult,
   PerfLogInfo,
   RatingFilter,
   RecycleBinEntry,
+  RenamePhotoResult,
   RenameResult,
   RepoFileInfo,
   UndoAction,
@@ -228,14 +231,7 @@ export const api = {
   getFolderPhotos(
     folder: string,
     rating: RatingFilter
-  ): Promise<{
-    folder: string;
-    photos: CachedImageRecord[];
-    totalInFolder: number;
-    dbSizeBytes: number;
-    rebuiltCount: number;
-    cacheMaxEdge: number;
-  }> {
+  ): Promise<FolderPhotosResult> {
     if (isTauriRuntime()) return tauriInvoke('list_folder_photos', { folder, rating });
     const q = new URLSearchParams({ folder, rating });
     return requestJson(`/api/folder/photos?${q.toString()}`);
@@ -380,7 +376,7 @@ export const api = {
     folder: string,
     fileName: string,
     rating: number
-  ): Promise<{ exif: ExifMetadata; previousRating: number; undoAction: UndoAction }> {
+  ): Promise<{ exif: ExifMetadata; previousRating: number; undoAction: UndoAction; staged?: boolean }> {
     if (isTauriRuntime()) return tauriInvoke('rate_photo', { folder, fileName, rating });
     return requestJson('/api/photo/rate', {
       method: 'POST',
@@ -398,6 +394,26 @@ export const api = {
     });
   },
 
+  renamePhoto(folder: string, fileName: string, newFileName: string): Promise<RenamePhotoResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke('rename_photo', { folder, fileName, newFileName });
+    }
+    return requestJson('/api/photo/rename', {
+      method: 'POST',
+      body: JSON.stringify({ folder, fileName, newFileName }),
+    });
+  },
+
+  applyChanges(folder: string): Promise<ApplyChangesResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke('apply_pending_changes', { folder });
+    }
+    return requestJson('/api/folder/apply-changes', {
+      method: 'POST',
+      body: JSON.stringify({ folder }),
+    });
+  },
+
   runBulkRename(scope: 'folder' | 'library', folder?: string): Promise<RenameResult> {
     if (isTauriRuntime()) {
       return tauriInvoke('run_python_bulk_rename', { scope, folder: folder ?? null });
@@ -411,7 +427,7 @@ export const api = {
   deletePhoto(
     folder: string,
     fileName: string
-  ): Promise<{ entry: RecycleBinEntry; undoAction: UndoAction }> {
+  ): Promise<{ entry: RecycleBinEntry; undoAction: UndoAction; staged?: boolean }> {
     if (isTauriRuntime()) return tauriInvoke('delete_photo', { folder, fileName });
     return requestJson('/api/photo/delete', {
       method: 'POST',

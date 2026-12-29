@@ -32,7 +32,9 @@ fn main() {
             commands::get_photo_thumb_and_meta,
             commands::rate_photo,
             commands::bulk_rate_photos,
+            commands::rename_photo,
             commands::delete_photo,
+            commands::apply_pending_changes,
             commands::undo_last_action,
             commands::get_undo_history,
             commands::list_recycle_bin,
@@ -52,6 +54,14 @@ fn main() {
             commands::clear_perf_log,
             commands::log_perf_event,
         ])
+        .on_window_event(|_window, event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+            ) {
+                cache::flush_active_folder_if_dirty();
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running PhotoDigest");
 }

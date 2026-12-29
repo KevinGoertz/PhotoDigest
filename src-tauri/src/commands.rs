@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Native Tauri 2 command backend for PhotoDigest on Windows.
-// Every filesystem / SQLite / image command is `async` and executed via
+// Every filesystem / binary cache / image command is `async` and executed via
 // `tauri::async_runtime::spawn_blocking` so the WebView2 UI thread NEVER freezes,
 // even when pointed at massive multi-terabyte photo archives.
 
 use crate::cache::{
-    apply_exif_orientation, encode_and_store_from_bytes, encode_resized_jpeg, file_mtime_ms,
-    get_cached_thumbnail_and_meta, get_directory_cache_stats, list_folder_fast,
-    list_image_files_on_disk, lookup_cached_blob_fast, lookup_cached_thumbnail_and_meta,
-    prune_missing_cache_entries, record_foreground_activity, remove_cache_entry,
-    sync_directory_cache, try_claim_cache_job, try_claim_encode_slot, update_cache_rating,
-    CachedImageRecord, DirectoryCacheStats, CACHE_DB_FILENAME,
+    apply_exif_orientation, build_folder_cache_atomic, commit_applied_delete,
+    commit_applied_rating, commit_applied_renames_batch, drop_active_folder_if_matches,
+    encode_resized_jpeg, file_mtime_ms, flush_active_folder_force, flush_active_folder_if_dirty,
+    get_directory_cache_stats, list_image_files_on_disk, lookup_blob_in_memory,
+    lookup_meta_in_memory, open_folder_into_memory, prune_missing_cache_entries,
+    read_single_view_from_disk, record_foreground_activity, revert_staged_rating,
+    snapshot_pending_ops, stage_bulk_rate, stage_delete_photo, stage_rate_photo,
+    stage_rename_photo, CachedImageRecord, DirectoryCacheStats, CACHE_DB_FILENAME,
 };
 use crate::exif::{read_exif_metadata, read_exif_metadata_from_bytes, write_exif_rating, ExifMetadata};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -78,6 +80,13 @@ pub struct FolderPhotosResponse {
     pub db_size_bytes: u64,
     pub rebuilt_count: usize,
     pub cache_max_edge: u32,
+    pub indexing: bool,
+    pub views_loaded: bool,
+    pub pending_count: usize,
+    pub pending_delete_count: usize,
+    pub pending_rating_count: usize,
+    pub pending_rename_count: usize,
+    pub cached_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +113,8 @@ pub struct UndoAction {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_rating: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub recycle_id: Option<String>,
     pub timestamp: i64,
 }
@@ -114,6 +125,26 @@ pub struct RateResponse {
     pub exif: ExifMetadata,
     pub previous_rating: u8,
     pub undo_action: UndoAction,
+    #[serde(default)]
+    pub staged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenamePhotoResponse {
+    pub record: CachedImageRecord,
+    pub previous_name: String,
+    pub undo_action: UndoAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyChangesResponse {
+    pub ratings_applied: usize,
+    pub renames_applied: usize,
+    pub deletes_applied: usize,
+    pub failed_count: usize,
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +152,8 @@ pub struct RateResponse {
 pub struct DeleteResponse {
     pub entry: RecycleBinEntry,
     pub undo_action: UndoAction,
+    #[serde(default)]
+    pub staged: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,7 +416,7 @@ fn sort_nodes(nodes: &mut [DirectoryNode], sort_order: &str) {
     });
 }
 
-/// Single-pass child folder summary: counts supported images, checks for `image_cache.db`,
+/// Single-pass child folder summary: counts supported images, checks for `photodigest.cache`,
 /// and detects non-skipped subdirectories in ONE `read_dir` call (3x fewer SMB round trips!).
 fn summarize_child_folder(dir: &Path) -> (usize, bool, bool) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -540,6 +573,10 @@ pub async fn save_config(config: AppConfig) -> Result<AppConfig, String> {
             python_rename_script_path: config.python_rename_script_path.trim().to_string(),
             perf_log_enabled: config.perf_log_enabled,
         };
+        let prev_cfg = load_config_inner();
+        if prev_cfg.library_path != sanitized.library_path {
+            flush_active_folder_if_dirty();
+        }
         let _ = ensure_recycle_bin(lib_path);
         let json = serde_json::to_string_pretty(&sanitized)
             .map_err(|e| format!("Failed serializing config: {e}"))?;
@@ -626,8 +663,9 @@ pub async fn list_folder_children(
     .map_err(|e| format!("Task failed: {e}"))?
 }
 
-/// Fast non-decoding folder listing: never decodes pixel data upfront!
-/// Thumbnails/previews are generated lazily on demand as each photo is displayed.
+/// Instant in-memory folder listing backed by `photodigest.cache`:
+/// - Cached folder: loads Header + Meta + Small Thumbs in one sequential burst and streams Views in background.
+/// - New folder: returns blank placeholders immediately and populates thumbnails in parallel.
 #[tauri::command]
 pub async fn list_folder_photos(
     folder: String,
@@ -641,22 +679,35 @@ pub async fn list_folder_photos(
             return Err(format!("Folder not found: {folder}"));
         }
         let label = if rel.is_empty() { "/" } else { &rel };
-        let (records, db_size_bytes) = list_folder_fast(&abs_dir, label, cfg.view_max_edge)?;
-        let total_in_folder = records.len();
+        let snap = open_folder_into_memory(
+            &abs_dir,
+            label,
+            cfg.view_max_edge,
+            cfg.thumb_quality,
+            false,
+        )?;
 
         let mask = parse_rating_filter(&rating);
-        let photos: Vec<CachedImageRecord> = records
+        let photos: Vec<CachedImageRecord> = snap
+            .records
             .into_iter()
-            .filter(|r| matches_rating_filter(r.rating, mask))
+            .filter(|r| !r.pending_delete && matches_rating_filter(r.rating, mask))
             .collect();
 
         Ok(FolderPhotosResponse {
             folder: rel,
             photos,
-            total_in_folder,
-            db_size_bytes,
+            total_in_folder: snap.total_in_folder,
+            db_size_bytes: snap.db_size_bytes,
             rebuilt_count: 0,
-            cache_max_edge: cfg.view_max_edge,
+            cache_max_edge: snap.cache_max_edge,
+            indexing: snap.indexing,
+            views_loaded: snap.views_loaded,
+            pending_count: snap.pending_count,
+            pending_delete_count: snap.pending_delete_count,
+            pending_rating_count: snap.pending_rating_count,
+            pending_rename_count: snap.pending_rename_count,
+            cached_count: snap.cached_count,
         })
     })
     .await
@@ -671,7 +722,7 @@ pub async fn get_photo_data_url(
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_config_inner();
-        let (abs_dir, abs_file, rel) =
+        let (abs_dir, abs_file, _rel) =
             resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
         if !abs_file.exists() {
             return Err(format!("File not found: {file_name}"));
@@ -679,30 +730,25 @@ pub async fn get_photo_data_url(
 
         if variant == "original" {
             let bytes = fs::read(&abs_file).map_err(|e| format!("Failed reading image: {e}"))?;
-            let ext = abs_file
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("jpg")
-                .to_ascii_lowercase();
-            let mime = match ext.as_str() {
-                "png" => "image/png",
-                "webp" => "image/webp",
-                _ => "image/jpeg",
-            };
+            let mime = image_mime_for_path(&abs_file);
             return Ok(format!("data:{mime};base64,{}", BASE64.encode(&bytes)));
         }
 
-        let label = if rel.is_empty() { "/" } else { &rel };
-        let v = if variant == "small" { "small" } else { "view" };
-        let (blob, _) = get_cached_thumbnail_and_meta(
-            &abs_dir,
-            label,
-            &file_name,
-            v,
-            cfg.view_max_edge,
-            cfg.thumb_quality,
-        )?;
-        Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)))
+        let norm_variant = if variant == "small" { "small" } else { "view" };
+        if let Some(blob) = lookup_blob_in_memory(&abs_dir, &file_name, norm_variant) {
+            return Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)));
+        }
+
+        if norm_variant == "view" {
+            if let Some(blob) = read_single_view_from_disk(&abs_dir, &file_name) {
+                return Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)));
+            }
+            let bytes = fs::read(&abs_file).map_err(|e| format!("Failed reading image: {e}"))?;
+            let mime = image_mime_for_path(&abs_file);
+            return Ok(format!("data:{mime};base64,{}", BASE64.encode(&bytes)));
+        }
+
+        Err("Thumbnail not ready yet".into())
     })
     .await
     .map_err(|e| format!("Task failed: {e}"))?
@@ -798,8 +844,8 @@ fn text_error_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
 }
 
 /// Zero-base64 binary protocol handler for `http://pdimg.localhost/...`.
-/// Hot cached path: cached AppConfig -> pooled read-only SQLite connection ->
-/// `prepare_cached` BLOB-only query -> raw JPEG bytes straight into WebView2.
+/// Hot cached path serves raw JPEG bytes directly from the in-memory active folder store
+/// (zero disk I/O, zero SQLite locks, zero base64 encoding).
 pub fn handle_pdimg_request(path: &str, query: &str) -> Response<Vec<u8>> {
     let cfg = load_config_inner();
     handle_pdimg_request_with_config(&cfg, path, query)
@@ -846,8 +892,6 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
             return text_error_response(StatusCode::BAD_REQUEST, "Missing file");
         };
         let variant = params.get("variant").map(String::as_str).unwrap_or("view");
-        let expected_size = params.get("s").and_then(|s| s.parse::<u64>().ok());
-        let expected_mtime = params.get("m").and_then(|m| m.parse::<i64>().ok());
 
         let Ok((abs_dir, abs_file, rel)) = resolve_safe_file(lib_root, folder, file_name) else {
             return text_error_response(StatusCode::BAD_REQUEST, "Invalid path");
@@ -866,28 +910,17 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
             };
         }
 
-        // 2. FAST PATH: serve cached BLOB directly from pooled read-only SQLite connection
-        //    with ZERO base64 encoding, ZERO JSON serialization, and ZERO per-file SMB stat()!
+        // 2. HOT PATH: serve raw JPEG bytes directly from in-memory active folder store!
         let t_req = Instant::now();
         let norm_variant = if variant == "small" { "small" } else { "view" };
-        let t_lookup = Instant::now();
-        if let Some(blob) = lookup_cached_blob_fast(
-            &abs_dir,
-            file_name,
-            norm_variant,
-            cfg.view_max_edge,
-            expected_size,
-            expected_mtime,
-        ) {
-            let lookup_ms = t_lookup.elapsed().as_millis();
+        if let Some(blob) = lookup_blob_in_memory(&abs_dir, file_name, norm_variant) {
             let blob_len = blob.len();
             crate::perf_log::log_lazy("pdimg.photo", || {
                 format!(
-                    "variant={} status=hit folder={:?} file={:?} lookup_ms={} total_ms={} bytes={}",
+                    "variant={} status=mem_hit folder={:?} file={:?} total_ms={} bytes={}",
                     norm_variant,
                     rel,
                     file_name,
-                    lookup_ms,
                     t_req.elapsed().as_millis(),
                     blob_len
                 )
@@ -899,126 +932,61 @@ fn handle_pdimg_request_with_config(cfg: &AppConfig, path: &str, query: &str) ->
                 blob,
             );
         }
-        let lookup_ms = t_lookup.elapsed().as_millis();
 
-        let label = if rel.is_empty() { "/" } else { &rel };
-
-        // 3. Cache miss for Viewer (`view`): return raw image bytes immediately and transcode
-        //    small+view previews to `image_cache.db` in the background from the same bytes.
+        // 3. Viewer (`view`) fallback: if background view stream hasn't finished yet, read just
+        //    this one slice from `photodigest.cache`; otherwise stream the original file directly.
         if norm_variant == "view" {
-            let t_read = Instant::now();
-            let fs_meta = match fs::metadata(&abs_file) {
-                Ok(m) => m,
-                Err(e) => {
-                    return text_error_response(StatusCode::NOT_FOUND, &format!("File not found: {e}"))
-                }
-            };
-            let fsize = fs_meta.len();
-            let mtime = fs_meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let bytes = match fs::read(&abs_file) {
-                Ok(b) => b,
-                Err(e) => {
-                    return text_error_response(StatusCode::NOT_FOUND, &format!("Read failed: {e}"))
-                }
-            };
-            let read_ms = t_read.elapsed().as_millis();
-            let raw_len = bytes.len();
-            let mime = image_mime_for_path(&abs_file);
-            let resp_bytes = bytes.clone();
-
-            let mut encode_queued = false;
-            if let (Some(guard), Some(encode_slot)) =
-                (try_claim_cache_job(&abs_file), try_claim_encode_slot())
-            {
-                encode_queued = true;
-                let bg_dir = abs_dir;
-                let bg_label = label.to_string();
-                let bg_file = file_name.clone();
-                let bg_path = abs_file;
-                let bg_max_edge = cfg.view_max_edge;
-                let bg_quality = cfg.thumb_quality;
-                tauri::async_runtime::spawn_blocking(move || {
-                    let _guard = guard;
-                    let _slot = encode_slot;
-                    let t_enc = Instant::now();
-                    let exif = read_exif_metadata_from_bytes(&bg_path, &bytes);
-                    let res = encode_and_store_from_bytes(
-                        &bg_dir,
-                        &bg_label,
-                        &bg_file,
-                        &bytes,
-                        fsize,
-                        mtime,
-                        exif,
-                        bg_max_edge,
-                        bg_quality,
-                    );
-                    let (ok, err_msg) = match res {
-                        Ok(_) => (true, String::new()),
-                        Err(e) => (false, e),
-                    };
-                    crate::perf_log::log_lazy("pdimg.encode_bg", || {
-                        format!(
-                            "folder={:?} file={:?} ok={} ms={} err={:?}",
-                            bg_label,
-                            bg_file,
-                            ok,
-                            t_enc.elapsed().as_millis(),
-                            err_msg
-                        )
-                    });
+            if let Some(blob) = read_single_view_from_disk(&abs_dir, file_name) {
+                let blob_len = blob.len();
+                crate::perf_log::log_lazy("pdimg.photo", || {
+                    format!(
+                        "variant=view status=disk_cache_hit folder={:?} file={:?} total_ms={} bytes={}",
+                        rel,
+                        file_name,
+                        t_req.elapsed().as_millis(),
+                        blob_len
+                    )
                 });
+                return binary_response(
+                    StatusCode::OK,
+                    "image/jpeg",
+                    "public, max-age=31536000, immutable",
+                    blob,
+                );
             }
 
-            crate::perf_log::log_lazy("pdimg.photo", || {
-                format!(
-                    "variant=view status=miss folder={:?} file={:?} lookup_ms={} read_ms={} total_ms={} bytes={} encode_queued={}",
-                    rel,
-                    file_name,
-                    lookup_ms,
-                    read_ms,
-                    t_req.elapsed().as_millis(),
-                    raw_len,
-                    encode_queued
-                )
-            });
-
-            return binary_response(
-                StatusCode::OK,
-                mime,
-                "public, max-age=300",
-                resp_bytes,
-            );
+            return match fs::read(&abs_file) {
+                Ok(bytes) => {
+                    let raw_len = bytes.len();
+                    crate::perf_log::log_lazy("pdimg.photo", || {
+                        format!(
+                            "variant=view status=raw_disk folder={:?} file={:?} total_ms={} bytes={}",
+                            rel,
+                            file_name,
+                            t_req.elapsed().as_millis(),
+                            raw_len
+                        )
+                    });
+                    binary_response(
+                        StatusCode::OK,
+                        image_mime_for_path(&abs_file),
+                        "public, max-age=300",
+                        bytes,
+                    )
+                }
+                Err(e) => text_error_response(StatusCode::NOT_FOUND, &format!("Read failed: {e}")),
+            };
         }
 
-        // 4. Cache miss for Grid thumbnail (`small`): generate & store tiny 360px JPEG
-        match get_cached_thumbnail_and_meta(
-            &abs_dir,
-            label,
-            file_name,
-            "small",
-            cfg.view_max_edge,
-            cfg.thumb_quality,
-        ) {
-            Ok((blob, _)) => binary_response(
-                StatusCode::OK,
-                "image/jpeg",
-                "public, max-age=31536000, immutable",
-                blob,
-            ),
-            Err(e) => text_error_response(StatusCode::NOT_FOUND, &e),
-        }
+        // 4. Grid thumbnail (`small`) not indexed yet: return 404 no-store so UI keeps blank tile
+        //    until parallel active-folder workers finish encoding this photo.
+        text_error_response(StatusCode::NOT_FOUND, "Thumbnail not ready yet")
     } else {
         text_error_response(StatusCode::NOT_FOUND, "Unknown pdimg route")
     }
 }
 
-/// Lightweight metadata-only command for uncached photos (streams only JPEG APP1 headers).
+/// Lightweight metadata-only command backed by the in-memory active folder store.
 #[tauri::command]
 pub async fn get_photo_meta(
     folder: String,
@@ -1028,6 +996,10 @@ pub async fn get_photo_meta(
         let cfg = load_config_inner();
         let (abs_dir, abs_file, _) =
             resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
+        if let Some(rec) = lookup_meta_in_memory(&abs_dir, &file_name) {
+            return Ok(rec);
+        }
+
         let fs_meta = fs::metadata(&abs_file).map_err(|e| format!("Stat failed: {e}"))?;
         let fsize = fs_meta.len();
         let mtime = fs_meta
@@ -1036,18 +1008,6 @@ pub async fn get_photo_meta(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-
-        if let Some((_, rec)) = lookup_cached_thumbnail_and_meta(
-            &abs_dir,
-            &file_name,
-            fsize,
-            mtime,
-            "view",
-            cfg.view_max_edge,
-        ) {
-            return Ok(rec);
-        }
-
         let exif = read_exif_metadata(&abs_file);
         let date_taken = exif.date_time_original.clone().unwrap_or_else(|| {
             chrono::DateTime::<chrono::Utc>::from_timestamp_millis(mtime)
@@ -1056,15 +1016,21 @@ pub async fn get_photo_meta(
         });
         Ok(CachedImageRecord {
             file_name,
+            pending_file_name: None,
             file_size: fsize,
             modified_at: mtime,
             rating: exif.rating,
+            committed_rating: exif.rating,
+            pending_rating: None,
+            pending_delete: false,
             width: 0,
             height: 0,
             date_taken,
             exif,
             cache_max_edge: cfg.view_max_edge,
             updated_at: 0,
+            has_thumb: false,
+            has_view: false,
         })
     })
     .await
@@ -1079,7 +1045,7 @@ pub async fn get_photo_thumb_and_meta(
 ) -> Result<PhotoPayload, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_config_inner();
-        let (abs_dir, abs_file, rel) =
+        let (abs_dir, abs_file, _rel) =
             resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
         if !abs_file.exists() {
             return Err(format!("File not found: {file_name}"));
@@ -1090,104 +1056,68 @@ pub async fn get_photo_thumb_and_meta(
             let mime = image_mime_for_path(&abs_file);
             return Ok(PhotoPayload {
                 data_url: format!("data:{mime};base64,{}", BASE64.encode(&bytes)),
-                meta: None,
+                meta: lookup_meta_in_memory(&abs_dir, &file_name),
             });
         }
 
-        let label = if rel.is_empty() { "/" } else { &rel };
+        let norm_variant = if variant == "small" { "small" } else { "view" };
+        if let Some(blob) = lookup_blob_in_memory(&abs_dir, &file_name, norm_variant) {
+            return Ok(PhotoPayload {
+                data_url: format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)),
+                meta: lookup_meta_in_memory(&abs_dir, &file_name),
+            });
+        }
 
-        // Fast path for Single-Image Viewer:
-        //   1. Serve cached blob instantly if present and fresh.
-        //   2. On cache miss, send the raw image immediately (decoded natively by WebView2 GPU)
-        //      and transcode small+view previews to image_cache.db in the background from the
-        //      exact same in-memory bytes (zero second SMB read!).
-        if variant != "small" {
-            let fs_meta = fs::metadata(&abs_file).map_err(|e| format!("Stat failed: {e}"))?;
-            let fsize = fs_meta.len();
-            let mtime = fs_meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-
-            if let Some((blob, rec)) = lookup_cached_thumbnail_and_meta(
-                &abs_dir,
-                &file_name,
-                fsize,
-                mtime,
-                "view",
-                cfg.view_max_edge,
-            ) {
+        if norm_variant == "view" {
+            if let Some(blob) = read_single_view_from_disk(&abs_dir, &file_name) {
                 return Ok(PhotoPayload {
                     data_url: format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)),
-                    meta: Some(rec),
+                    meta: lookup_meta_in_memory(&abs_dir, &file_name),
                 });
             }
-
             let bytes = fs::read(&abs_file).map_err(|e| format!("Failed reading image: {e}"))?;
             let mime = image_mime_for_path(&abs_file);
-            let exif = read_exif_metadata_from_bytes(&abs_file, &bytes);
-            let date_taken = exif.date_time_original.clone().unwrap_or_else(|| {
-                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(mtime)
-                    .map(|d| d.to_rfc3339())
-                    .unwrap_or_default()
-            });
-            let data_url = format!("data:{mime};base64,{}", BASE64.encode(&bytes));
-
-            let prelim_rec = CachedImageRecord {
-                file_name: file_name.clone(),
-                file_size: fsize,
-                modified_at: mtime,
-                rating: exif.rating,
-                width: 0,
-                height: 0,
-                date_taken,
-                exif: exif.clone(),
-                cache_max_edge: cfg.view_max_edge,
-                updated_at: 0,
-            };
-
-            if let Some(guard) = try_claim_cache_job(&abs_file) {
-                let bg_dir = abs_dir;
-                let bg_label = label.to_string();
-                let bg_file_name = file_name;
-                let bg_max_edge = cfg.view_max_edge;
-                let bg_quality = cfg.thumb_quality;
-                tauri::async_runtime::spawn_blocking(move || {
-                    let _guard = guard;
-                    let _ = encode_and_store_from_bytes(
-                        &bg_dir,
-                        &bg_label,
-                        &bg_file_name,
-                        &bytes,
-                        fsize,
-                        mtime,
-                        exif,
-                        bg_max_edge,
-                        bg_quality,
-                    );
+            let meta = lookup_meta_in_memory(&abs_dir, &file_name).or_else(|| {
+                let fs_meta = fs::metadata(&abs_file).ok()?;
+                let fsize = fs_meta.len();
+                let mtime = fs_meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let exif = read_exif_metadata_from_bytes(&abs_file, &bytes);
+                let date_taken = exif.date_time_original.clone().unwrap_or_else(|| {
+                    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(mtime)
+                        .map(|d| d.to_rfc3339())
+                        .unwrap_or_default()
                 });
-            }
-
+                Some(CachedImageRecord {
+                    file_name,
+                    pending_file_name: None,
+                    file_size: fsize,
+                    modified_at: mtime,
+                    rating: exif.rating,
+                    committed_rating: exif.rating,
+                    pending_rating: None,
+                    pending_delete: false,
+                    width: 0,
+                    height: 0,
+                    date_taken,
+                    exif,
+                    cache_max_edge: cfg.view_max_edge,
+                    updated_at: 0,
+                    has_thumb: false,
+                    has_view: false,
+                })
+            });
             return Ok(PhotoPayload {
-                data_url,
-                meta: Some(prelim_rec),
+                data_url: format!("data:{mime};base64,{}", BASE64.encode(&bytes)),
+                meta,
             });
         }
 
-        let (blob, rec) = get_cached_thumbnail_and_meta(
-            &abs_dir,
-            label,
-            &file_name,
-            "small",
-            cfg.view_max_edge,
-            cfg.thumb_quality,
-        )?;
-        Ok(PhotoPayload {
-            data_url: format!("data:image/jpeg;base64,{}", BASE64.encode(&blob)),
-            meta: Some(rec),
-        })
+        Err("Thumbnail not ready yet".into())
     })
     .await
     .map_err(|e| format!("Task failed: {e}"))?
@@ -1201,16 +1131,18 @@ pub async fn rate_photo(
 ) -> Result<RateResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_config_inner();
-        let (abs_dir, abs_file, rel) =
+        let (abs_dir, _abs_file, rel) =
             resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
-        if !abs_file.exists() {
-            return Err(format!("File not found: {file_name}"));
-        }
-        let before = read_exif_metadata(&abs_file);
-        let clamped = rating.min(5);
-        let updated = write_exif_rating(&abs_file, clamped)?;
         let label = if rel.is_empty() { "/" } else { &rel };
-        let _ = update_cache_rating(&abs_dir, label, &file_name, &updated);
+        let clamped = rating.min(5);
+        let (prev_rating, _, rec) = stage_rate_photo(
+            &abs_dir,
+            label,
+            &file_name,
+            clamped,
+            cfg.view_max_edge,
+            cfg.thumb_quality,
+        )?;
 
         let ts = now_ms();
         let undo_action = push_undo_action(UndoAction {
@@ -1218,16 +1150,18 @@ pub async fn rate_photo(
             action_type: "rate".into(),
             folder: rel,
             file_name,
-            previous_rating: before.rating,
+            previous_rating: prev_rating,
             new_rating: Some(clamped),
+            previous_name: None,
             recycle_id: None,
             timestamp: ts,
         });
 
         Ok(RateResponse {
-            exif: updated,
-            previous_rating: before.rating,
+            exif: rec.exif,
+            previous_rating: prev_rating,
             undo_action,
+            staged: true,
         })
     })
     .await
@@ -1283,36 +1217,14 @@ fn bulk_rate_photos_inner(
     rating_filter: &str,
     rating: u8,
     max_edge: u32,
+    quality: u8,
 ) -> Result<BulkRateResponse, String> {
     let clamped = rating.min(5);
     let mask = parse_rating_filter(rating_filter);
-    let (records, _) = list_folder_fast(abs_dir, label, max_edge)?;
-    let mut updated_count = 0usize;
-    let mut failed_count = 0usize;
-
-    for rec in records {
-        if !matches_rating_filter(rec.rating, mask) {
-            continue;
-        }
-        let abs_file = abs_dir.join(&rec.file_name);
-        if !abs_file.exists() {
-            failed_count += 1;
-            continue;
-        }
-        match write_exif_rating(&abs_file, clamped) {
-            Ok(updated_exif) => {
-                let _ = update_cache_rating(abs_dir, label, &rec.file_name, &updated_exif);
-                updated_count += 1;
-            }
-            Err(_) => {
-                failed_count += 1;
-            }
-        }
-    }
-
+    let updated_count = stage_bulk_rate(abs_dir, label, mask, clamped, max_edge, quality)?;
     Ok(BulkRateResponse {
         updated_count,
-        failed_count,
+        failed_count: 0,
         rating: clamped,
     })
 }
@@ -1330,7 +1242,57 @@ pub async fn bulk_rate_photos(
             return Err(format!("Folder not found: {folder}"));
         }
         let label = if rel.is_empty() { "/" } else { &rel };
-        bulk_rate_photos_inner(&abs_dir, label, &rating_filter, rating, cfg.view_max_edge)
+        bulk_rate_photos_inner(
+            &abs_dir,
+            label,
+            &rating_filter,
+            rating,
+            cfg.view_max_edge,
+            cfg.thumb_quality,
+        )
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn rename_photo(
+    folder: String,
+    file_name: String,
+    new_file_name: String,
+) -> Result<RenamePhotoResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let (abs_dir, _abs_file, rel) =
+            resolve_safe_file(Path::new(&cfg.library_path), &folder, &file_name)?;
+        let label = if rel.is_empty() { "/" } else { &rel };
+        let (previous_name, record) = stage_rename_photo(
+            &abs_dir,
+            label,
+            &file_name,
+            &new_file_name,
+            cfg.view_max_edge,
+            cfg.thumb_quality,
+        )?;
+
+        let ts = now_ms();
+        let undo_action = push_undo_action(UndoAction {
+            id: format!("{ts}-n"),
+            action_type: "rename".into(),
+            folder: rel,
+            file_name,
+            previous_rating: record.rating,
+            new_rating: None,
+            previous_name: Some(previous_name.clone()),
+            recycle_id: None,
+            timestamp: ts,
+        });
+
+        Ok(RenamePhotoResponse {
+            record,
+            previous_name,
+            undo_action,
+        })
     })
     .await
     .map_err(|e| format!("Task failed: {e}"))?
@@ -1341,53 +1303,300 @@ pub async fn delete_photo(folder: String, file_name: String) -> Result<DeleteRes
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_config_inner();
         let lib_root = Path::new(&cfg.library_path);
-        let (abs_dir, abs_file, rel) = resolve_safe_file(lib_root, &folder, &file_name)?;
-        if !abs_file.exists() {
-            return Err(format!("File not found: {file_name}"));
-        }
-
-        let file_size = fs::metadata(&abs_file).map(|m| m.len()).unwrap_or(0);
-        let before = read_exif_metadata(&abs_file);
-        let bin = ensure_recycle_bin(lib_root)?;
-        let ts = now_ms();
-        let recycle_id = format!("{ts}_{}", std::process::id());
-        let stored_file_name = format!("{recycle_id}__{file_name}");
-        let dest = bin.join(&stored_file_name);
-
-        fs::rename(&abs_file, &dest).or_else(|_| {
-            fs::copy(&abs_file, &dest).map_err(|e| format!("Copy to recycle bin failed: {e}"))?;
-            fs::remove_file(&abs_file).map_err(|e| format!("Remove original failed: {e}"))
-        })?;
-
+        let (abs_dir, _abs_file, rel) = resolve_safe_file(lib_root, &folder, &file_name)?;
         let label = if rel.is_empty() { "/" } else { &rel };
-        let _ = remove_cache_entry(&abs_dir, label, &file_name);
+        let (eff_rating, file_size) = stage_delete_photo(
+            &abs_dir,
+            label,
+            &file_name,
+            true,
+            cfg.view_max_edge,
+            cfg.thumb_quality,
+        )?;
 
+        let ts = now_ms();
         let entry = RecycleBinEntry {
-            recycle_id: recycle_id.clone(),
-            stored_file_name,
+            recycle_id: String::new(),
+            stored_file_name: String::new(),
             original_folder: rel.clone(),
             original_file_name: file_name.clone(),
-            previous_rating: before.rating,
+            previous_rating: eff_rating,
             deleted_at: ts,
             file_size,
         };
-
-        let mut manifest = load_manifest(lib_root);
-        manifest.insert(0, entry.clone());
-        save_manifest(lib_root, &manifest)?;
 
         let undo_action = push_undo_action(UndoAction {
             id: format!("{ts}-d"),
             action_type: "delete".into(),
             folder: rel,
             file_name,
-            previous_rating: before.rating,
+            previous_rating: eff_rating,
             new_rating: None,
-            recycle_id: Some(recycle_id),
+            previous_name: None,
+            recycle_id: None,
             timestamp: ts,
         });
 
-        Ok(DeleteResponse { entry, undo_action })
+        Ok(DeleteResponse {
+            entry,
+            undo_action,
+            staged: true,
+        })
+    })
+    .await
+    .map_err(|e| format!("Task failed: {e}"))?
+}
+
+fn apply_pending_changes_inner(
+    lib_root: &Path,
+    abs_dir: &Path,
+    rel: &str,
+) -> Result<ApplyChangesResponse, String> {
+    let ops = snapshot_pending_ops(abs_dir);
+    let mut ratings_applied = 0usize;
+    let mut renames_applied = 0usize;
+    let mut deletes_applied = 0usize;
+    let mut failed_count = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    let mut committed_delete_names: HashSet<String> = HashSet::new();
+    let mut committed_rate_names: HashSet<String> = HashSet::new();
+    let mut committed_rename_names: HashSet<String> = HashSet::new();
+
+    // 1. Apply staged deletes (move into .recycle_bin, writing manifest.json once at the end)
+    let delete_ops: Vec<_> = ops.iter().filter(|op| op.pending_delete).collect();
+    if !delete_ops.is_empty() {
+        let bin = ensure_recycle_bin(lib_root)?;
+        let mut manifest = load_manifest(lib_root);
+        let mut manifest_dirty = false;
+        let base_ts = now_ms();
+
+        for (seq, op) in delete_ops.into_iter().enumerate() {
+            let src = abs_dir.join(&op.original_file_name);
+            if !src.exists() {
+                commit_applied_delete(abs_dir, &op.original_file_name);
+                committed_delete_names.insert(op.original_file_name.clone());
+                continue;
+            }
+            let file_size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            let before = read_exif_metadata(&src);
+            let recycle_id = format!("{}_{}_{}", base_ts, std::process::id(), seq);
+            let stored_file_name = format!("{recycle_id}__{}", op.original_file_name);
+            let dest = bin.join(&stored_file_name);
+            let move_res = fs::rename(&src, &dest).or_else(|_| {
+                fs::copy(&src, &dest)
+                    .map_err(|e| format!("Copy to recycle bin failed: {e}"))?;
+                fs::remove_file(&src).map_err(|e| format!("Remove original failed: {e}"))
+            });
+            match move_res {
+                Ok(()) => {
+                    manifest.insert(
+                        0,
+                        RecycleBinEntry {
+                            recycle_id,
+                            stored_file_name,
+                            original_folder: rel.to_string(),
+                            original_file_name: op.original_file_name.clone(),
+                            previous_rating: before.rating,
+                            deleted_at: base_ts,
+                            file_size,
+                        },
+                    );
+                    manifest_dirty = true;
+                    commit_applied_delete(abs_dir, &op.original_file_name);
+                    committed_delete_names.insert(op.original_file_name.clone());
+                    deletes_applied += 1;
+                }
+                Err(e) => {
+                    failed_count += 1;
+                    errors.push(format!("Delete {} failed: {e}", op.original_file_name));
+                }
+            }
+        }
+        if manifest_dirty {
+            save_manifest(lib_root, &manifest)?;
+        }
+    }
+
+    // 2. Apply staged EXIF/XMP ratings on non-deleted photos before renaming their filenames
+    for op in &ops {
+        if op.pending_delete {
+            continue;
+        }
+        let Some(target_rating) = op.pending_rating else {
+            continue;
+        };
+        let src = abs_dir.join(&op.original_file_name);
+        if !src.exists() {
+            failed_count += 1;
+            errors.push(format!("Rate {} failed: file not found", op.original_file_name));
+            continue;
+        }
+        match write_exif_rating(&src, target_rating.min(5)) {
+            Ok(updated_exif) => {
+                let (new_size, new_mtime) = fs::metadata(&src)
+                    .map(|m| {
+                        let mt = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        (m.len(), mt)
+                    })
+                    .unwrap_or((0, 0));
+                commit_applied_rating(
+                    abs_dir,
+                    &op.original_file_name,
+                    updated_exif,
+                    new_size,
+                    new_mtime,
+                );
+                committed_rate_names.insert(op.original_file_name.clone());
+                ratings_applied += 1;
+            }
+            Err(e) => {
+                failed_count += 1;
+                errors.push(format!("Rate {} failed: {e}", op.original_file_name));
+            }
+        }
+    }
+
+    // 3. Apply staged renames via safe two-phase temp rename (handles swaps and Windows case-only renames)
+    let rename_ops: Vec<(String, String)> = ops
+        .iter()
+        .filter(|op| !op.pending_delete)
+        .filter_map(|op| {
+            op.pending_file_name
+                .as_ref()
+                .map(|target| (op.original_file_name.clone(), target.clone()))
+        })
+        .collect();
+
+    if !rename_ops.is_empty() {
+        let batch_sources_lower: HashSet<String> = rename_ops
+            .iter()
+            .map(|(old_name, _)| old_name.to_ascii_lowercase())
+            .collect();
+        let disk_lower_set: HashSet<String> = list_image_files_on_disk(abs_dir)
+            .into_iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+
+        let mut valid_renames: Vec<(String, String, PathBuf)> = Vec::new();
+        let ts = now_ms();
+        for (idx, (old_name, new_name)) in rename_ops.into_iter().enumerate() {
+            if resolve_safe_file(lib_root, rel, &new_name).is_err()
+                || !crate::cache::is_supported_image_name(&new_name)
+            {
+                failed_count += 1;
+                errors.push(format!("Rename {old_name} -> {new_name} failed: invalid name"));
+                continue;
+            }
+            let new_lower = new_name.to_ascii_lowercase();
+            let old_lower = old_name.to_ascii_lowercase();
+            if new_lower != old_lower
+                && disk_lower_set.contains(&new_lower)
+                && !batch_sources_lower.contains(&new_lower)
+            {
+                failed_count += 1;
+                errors.push(format!(
+                    "Rename {old_name} -> {new_name} failed: target already exists"
+                ));
+                continue;
+            }
+            let src = abs_dir.join(&old_name);
+            if !src.exists() {
+                failed_count += 1;
+                errors.push(format!("Rename {old_name} failed: file not found"));
+                continue;
+            }
+            let tmp_path = abs_dir.join(format!(".__pd_tmp_{ts}_{idx}_{new_name}"));
+            valid_renames.push((old_name, new_name, tmp_path));
+        }
+
+        // Phase 1: move sources to unique temporary names
+        let mut staged_tmp: Vec<(String, String, PathBuf)> = Vec::new();
+        for (old_name, new_name, tmp_path) in valid_renames {
+            let src = abs_dir.join(&old_name);
+            match fs::rename(&src, &tmp_path) {
+                Ok(()) => staged_tmp.push((old_name, new_name, tmp_path)),
+                Err(e) => {
+                    failed_count += 1;
+                    errors.push(format!("Rename {old_name} -> {new_name} failed: {e}"));
+                }
+            }
+        }
+
+        // Phase 2: move temporary names to final destinations
+        let mut applied_pairs: Vec<(String, String)> = Vec::with_capacity(staged_tmp.len());
+        for (old_name, new_name, tmp_path) in staged_tmp {
+            let dest = abs_dir.join(&new_name);
+            match fs::rename(&tmp_path, &dest) {
+                Ok(()) => {
+                    committed_rename_names.insert(old_name.clone());
+                    applied_pairs.push((old_name, new_name));
+                    renames_applied += 1;
+                }
+                Err(e) => {
+                    // Best-effort rollback to original name
+                    let _ = fs::rename(&tmp_path, abs_dir.join(&old_name));
+                    failed_count += 1;
+                    errors.push(format!("Rename {old_name} -> {new_name} failed: {e}"));
+                }
+            }
+        }
+        commit_applied_renames_batch(abs_dir, &applied_pairs);
+    }
+
+    // 4. Write the updated binary cache file atomically
+    if let Err(e) = flush_active_folder_force(abs_dir) {
+        failed_count += 1;
+        errors.push(format!("Cache flush warning: {e}"));
+    }
+
+    // 5. Remove committed staged undo actions for this folder
+    if !committed_delete_names.is_empty()
+        || !committed_rate_names.is_empty()
+        || !committed_rename_names.is_empty()
+    {
+        let remaining: Vec<UndoAction> = load_undo_stack()
+            .into_iter()
+            .filter(|a| {
+                if a.folder != rel {
+                    return true;
+                }
+                match a.action_type.as_str() {
+                    "delete" if a.recycle_id.is_none() => {
+                        !committed_delete_names.contains(&a.file_name)
+                    }
+                    "rate" => !committed_rate_names.contains(&a.file_name),
+                    "rename" => !committed_rename_names.contains(&a.file_name),
+                    _ => true,
+                }
+            })
+            .collect();
+        save_undo_stack(&remaining);
+    }
+
+    Ok(ApplyChangesResponse {
+        ratings_applied,
+        renames_applied,
+        deletes_applied,
+        failed_count,
+        errors,
+    })
+}
+
+#[tauri::command]
+pub async fn apply_pending_changes(folder: String) -> Result<ApplyChangesResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config_inner();
+        let lib_root = Path::new(&cfg.library_path);
+        let (abs_dir, rel) = resolve_safe_folder(lib_root, &folder)?;
+        if !abs_dir.exists() || !abs_dir.is_dir() {
+            return Err(format!("Folder not found: {folder}"));
+        }
+        apply_pending_changes_inner(lib_root, &abs_dir, &rel)
     })
     .await
     .map_err(|e| format!("Task failed: {e}"))?
@@ -1452,14 +1661,17 @@ pub async fn undo_last_action() -> Result<UndoResponse, String> {
         let cfg = load_config_inner();
 
         if action.action_type == "rate" {
-            let (abs_dir, abs_file, rel) =
+            let (abs_dir, _abs_file, rel) =
                 resolve_safe_file(Path::new(&cfg.library_path), &action.folder, &action.file_name)?;
-            if !abs_file.exists() {
-                return Err(format!("Cannot revert rating: {} not found", action.file_name));
-            }
-            let reverted = write_exif_rating(&abs_file, action.previous_rating)?;
             let label = if rel.is_empty() { "/" } else { &rel };
-            let _ = update_cache_rating(&abs_dir, label, &action.file_name, &reverted);
+            revert_staged_rating(
+                &abs_dir,
+                label,
+                &action.file_name,
+                action.previous_rating,
+                cfg.view_max_edge,
+                cfg.thumb_quality,
+            )?;
             Ok(UndoResponse {
                 empty: false,
                 folder: Some(rel),
@@ -1468,15 +1680,55 @@ pub async fn undo_last_action() -> Result<UndoResponse, String> {
                 remaining_undo: Some(stack.len()),
                 action: Some(action),
             })
-        } else {
-            let Some(ref rid) = action.recycle_id else {
-                return Err("Missing recycle bin reference".into());
-            };
+        } else if action.action_type == "rename" {
+            let (abs_dir, _abs_file, rel) =
+                resolve_safe_file(Path::new(&cfg.library_path), &action.folder, &action.file_name)?;
+            let label = if rel.is_empty() { "/" } else { &rel };
+            if let Some(ref prev_name) = action.previous_name {
+                let _ = stage_rename_photo(
+                    &abs_dir,
+                    label,
+                    &action.file_name,
+                    prev_name,
+                    cfg.view_max_edge,
+                    cfg.thumb_quality,
+                )?;
+            }
+            Ok(UndoResponse {
+                empty: false,
+                folder: Some(rel),
+                file_name: Some(action.file_name.clone()),
+                restored_rating: None,
+                remaining_undo: Some(stack.len()),
+                action: Some(action),
+            })
+        } else if let Some(ref rid) = action.recycle_id {
             let restored = restore_inner(rid)?;
             Ok(UndoResponse {
                 empty: false,
                 folder: Some(restored.folder),
                 file_name: Some(restored.file_name),
+                restored_rating: Some(action.previous_rating),
+                remaining_undo: Some(stack.len()),
+                action: Some(action),
+            })
+        } else {
+            // Staged in-memory delete — unstage instantly without touching .recycle_bin!
+            let (abs_dir, _abs_file, rel) =
+                resolve_safe_file(Path::new(&cfg.library_path), &action.folder, &action.file_name)?;
+            let label = if rel.is_empty() { "/" } else { &rel };
+            let _ = stage_delete_photo(
+                &abs_dir,
+                label,
+                &action.file_name,
+                false,
+                cfg.view_max_edge,
+                cfg.thumb_quality,
+            )?;
+            Ok(UndoResponse {
+                empty: false,
+                folder: Some(rel),
+                file_name: Some(action.file_name.clone()),
                 restored_rating: Some(action.previous_rating),
                 remaining_undo: Some(stack.len()),
                 action: Some(action),
@@ -1640,7 +1892,6 @@ pub async fn get_cache_stats(folder: Option<String>) -> Result<Vec<DirectoryCach
 
 fn rebuild_all_recursive(
     dir: &Path,
-    rel: &str,
     max_edge: u32,
     quality: u8,
     folders_rebuilt: &mut usize,
@@ -1648,10 +1899,12 @@ fn rebuild_all_recursive(
 ) {
     let photos = list_image_files_on_disk(dir);
     if !photos.is_empty() || dir.join(CACHE_DB_FILENAME).exists() {
-        let label = if rel.is_empty() { "/" } else { rel };
-        if let Ok((_, _, cnt)) = sync_directory_cache(dir, label, max_edge, quality, true) {
+        if let Ok((_total, _bytes, rebuilt)) =
+            build_folder_cache_atomic(dir, max_edge, quality, true, || false)
+        {
+            drop_active_folder_if_matches(dir);
             *folders_rebuilt += 1;
-            *photos_rebuilt += cnt;
+            *photos_rebuilt += rebuilt;
         }
     }
     if let Ok(entries) = fs::read_dir(dir) {
@@ -1666,12 +1919,7 @@ fn rebuild_all_recursive(
             if should_skip_dir_name(name) {
                 continue;
             }
-            let child_rel = if rel.is_empty() {
-                name.to_string()
-            } else {
-                format!("{rel}/{name}")
-            };
-            rebuild_all_recursive(&p, &child_rel, max_edge, quality, folders_rebuilt, photos_rebuilt);
+            rebuild_all_recursive(&p, max_edge, quality, folders_rebuilt, photos_rebuilt);
         }
     }
 }
@@ -1682,10 +1930,10 @@ pub async fn rebuild_cache(folder: Option<String>) -> Result<RebuildResponse, St
         let cfg = load_config_inner();
         let lib_root = Path::new(&cfg.library_path);
         if let Some(f) = folder {
-            let (abs, rel) = resolve_safe_folder(lib_root, &f)?;
-            let label = if rel.is_empty() { "/" } else { &rel };
-            let (_, _, count) =
-                sync_directory_cache(&abs, label, cfg.view_max_edge, cfg.thumb_quality, true)?;
+            let (abs, _rel) = resolve_safe_folder(lib_root, &f)?;
+            let (_total, _bytes, count) =
+                build_folder_cache_atomic(&abs, cfg.view_max_edge, cfg.thumb_quality, true, || false)?;
+            drop_active_folder_if_matches(&abs);
             return Ok(RebuildResponse {
                 folders_rebuilt: 1,
                 photos_rebuilt: count,
@@ -1695,7 +1943,6 @@ pub async fn rebuild_cache(folder: Option<String>) -> Result<RebuildResponse, St
         let mut photos_rebuilt = 0usize;
         rebuild_all_recursive(
             lib_root,
-            "",
             cfg.view_max_edge,
             cfg.thumb_quality,
             &mut folders_rebuilt,
@@ -1721,7 +1968,7 @@ pub async fn get_repo_info() -> Result<Vec<RepoFileInfo>, String> {
         },
         RepoFileInfo {
             path: "src-tauri/src/commands.rs".into(),
-            description: "Native Windows Rust backend (async spawn_blocking, lazy per-folder image_cache.db, lossless EXIF/XMP)".into(),
+            description: "Native Windows Rust backend (async spawn_blocking, in-memory binary photodigest.cache, staged edits + Apply Changes, lossless EXIF/XMP)".into(),
             exists: true,
             preview: "Running natively via Tauri 2 + Windows WebView2 (no Node.js required).".into(),
         },
@@ -1730,15 +1977,14 @@ pub async fn get_repo_info() -> Result<Vec<RepoFileInfo>, String> {
 
 fn reconcile_cache_after_rename(
     dir: &Path,
-    rel: &str,
+    _rel: &str,
     recursive: bool,
     folders_reconciled: &mut usize,
     rows_pruned: &mut usize,
 ) {
-    let label = if rel.is_empty() { "/" } else { rel };
     if dir.join(CACHE_DB_FILENAME).exists() {
         *folders_reconciled += 1;
-        if let Ok(pruned) = prune_missing_cache_entries(dir, label) {
+        if let Ok(pruned) = prune_missing_cache_entries(dir) {
             *rows_pruned += pruned;
         }
     }
@@ -1906,7 +2152,15 @@ pub async fn log_perf_event(event: String, details: String) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::encode_and_store_from_bytes;
+
+    fn write_sample_jpeg(path: &Path, w: u32, h: u32) {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([10, 90, 180]));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        fs::write(path, cursor.into_inner()).expect("write jpeg");
+    }
 
     #[test]
     fn query_parsing_and_percent_decoding() {
@@ -1988,34 +2242,14 @@ mod tests {
 
     #[test]
     fn pdimg_handler_serves_cached_binary_and_rejects_bad_requests() {
+        let _lock = crate::cache::test_active_folder_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         let sub = dir.path().join("Trip");
         fs::create_dir_all(&sub).expect("mkdir Trip");
 
-        let img = image::RgbImage::from_pixel(320, 240, image::Rgb([10, 90, 180]));
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(img)
-            .write_to(&mut cursor, image::ImageFormat::Jpeg)
-            .expect("encode jpeg");
-        let bytes = cursor.into_inner();
         let file_path = sub.join("pic.jpg");
-        fs::write(&file_path, &bytes).expect("write jpeg");
-        let meta = fs::metadata(&file_path).expect("stat jpeg");
-        let fsize = meta.len();
-        let mtime = file_mtime_ms(&file_path);
-
-        encode_and_store_from_bytes(
-            &sub,
-            "Trip",
-            "pic.jpg",
-            &bytes,
-            fsize,
-            mtime,
-            ExifMetadata::default(),
-            1600,
-            85,
-        )
-        .expect("cache jpeg");
+        write_sample_jpeg(&file_path, 320, 240);
+        build_folder_cache_atomic(&sub, 1600, 85, false, || false).expect("build cache");
 
         let cfg = AppConfig {
             library_path: dir.path().to_string_lossy().to_string(),
@@ -2026,18 +2260,27 @@ mod tests {
             perf_log_enabled: false,
         };
 
-        let query = format!("folder=Trip&file=pic.jpg&variant=view&s={fsize}&m={mtime}");
-        let ok_resp = handle_pdimg_request_with_config(&cfg, "/photo", &query);
-        assert_eq!(ok_resp.status(), StatusCode::OK);
+        // 1. Before active folder is opened in memory, view falls back to single-slice disk cache read
+        drop_active_folder_if_matches(&sub);
+        let disk_view =
+            handle_pdimg_request_with_config(&cfg, "/photo", "folder=Trip&file=pic.jpg&variant=view");
+        assert_eq!(disk_view.status(), StatusCode::OK);
+        assert!(disk_view.body().starts_with(&[0xff, 0xd8]));
+
+        // 2. When opened into memory, both small & view are served straight from RAM
+        open_folder_into_memory(&sub, "Trip", 1600, 85, true).expect("open in memory");
+        let mem_small =
+            handle_pdimg_request_with_config(&cfg, "/photo", "folder=Trip&file=pic.jpg&variant=small");
+        assert_eq!(mem_small.status(), StatusCode::OK);
         assert_eq!(
-            ok_resp.headers().get("Content-Type").and_then(|v| v.to_str().ok()),
+            mem_small.headers().get("Content-Type").and_then(|v| v.to_str().ok()),
             Some("image/jpeg")
         );
         assert_eq!(
-            ok_resp.headers().get("Cache-Control").and_then(|v| v.to_str().ok()),
+            mem_small.headers().get("Cache-Control").and_then(|v| v.to_str().ok()),
             Some("public, max-age=31536000, immutable")
         );
-        assert!(ok_resp.body().starts_with(&[0xff, 0xd8]));
+        assert!(mem_small.body().starts_with(&[0xff, 0xd8]));
 
         let bad_resp = handle_pdimg_request_with_config(&cfg, "/photo", "folder=..&file=pic.jpg");
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
@@ -2045,7 +2288,7 @@ mod tests {
         let missing_resp = handle_pdimg_request_with_config(&cfg, "/unknown", "");
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 
-        crate::cache::invalidate_readonly_conn(&sub);
+        drop_active_folder_if_matches(&sub);
     }
 
     #[test]
@@ -2096,55 +2339,142 @@ mod tests {
 
     #[test]
     fn bulk_rate_updates_only_matching_photos_and_prune_removes_renamed_rows() {
+        let _lock = crate::cache::test_active_folder_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         let folder = dir.path();
 
-        let make_jpg = |name: &str, rating: u8| {
-            let img = image::RgbImage::from_pixel(120, 80, image::Rgb([50, 100, 150]));
-            let mut cursor = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgb8(img)
-                .write_to(&mut cursor, image::ImageFormat::Jpeg)
-                .expect("encode jpeg");
-            let bytes = cursor.into_inner();
-            let path = folder.join(name);
-            fs::write(&path, &bytes).expect("write jpeg");
-            let meta = fs::metadata(&path).expect("stat");
-            let fsize = meta.len();
-            let mtime = file_mtime_ms(&path);
-            let mut exif = ExifMetadata::default();
-            exif.rating = rating;
-            encode_and_store_from_bytes(folder, "Test", name, &bytes, fsize, mtime, exif, 1600, 80)
-                .expect("cache jpeg");
-            if rating > 0 {
-                write_exif_rating(&path, rating).expect("write initial rating");
-                let _ = update_cache_rating(
-                    folder,
-                    "Test",
-                    name,
-                    &read_exif_metadata(&path),
-                );
-            }
-        };
+        write_sample_jpeg(&folder.join("one.jpg"), 120, 80);
+        write_sample_jpeg(&folder.join("two.jpg"), 120, 80);
+        write_sample_jpeg(&folder.join("three.jpg"), 120, 80);
+        write_exif_rating(&folder.join("two.jpg"), 1).expect("rate two");
+        write_exif_rating(&folder.join("three.jpg"), 4).expect("rate three");
 
-        make_jpg("one.jpg", 0);
-        make_jpg("two.jpg", 1);
-        make_jpg("three.jpg", 4);
+        build_folder_cache_atomic(folder, 1600, 80, false, || false).expect("build cache");
+        open_folder_into_memory(folder, "Test", 1600, 80, true).expect("open cache");
 
-        let res = bulk_rate_photos_inner(folder, "Test", "unrated,1", 2, 1600).expect("bulk rate");
+        let res = bulk_rate_photos_inner(folder, "Test", "unrated,1", 2, 1600, 80).expect("bulk rate");
         assert_eq!(res.updated_count, 2);
         assert_eq!(res.failed_count, 0);
         assert_eq!(res.rating, 2);
 
+        // Source files remain untouched until Apply Changes!
+        assert_eq!(read_exif_metadata(&folder.join("one.jpg")).rating, 0);
+        assert_eq!(read_exif_metadata(&folder.join("two.jpg")).rating, 1);
+        assert_eq!(read_exif_metadata(&folder.join("three.jpg")).rating, 4);
+
+        // In-memory store shows updated effective ratings immediately
+        assert_eq!(lookup_meta_in_memory(folder, "one.jpg").unwrap().rating, 2);
+        assert_eq!(lookup_meta_in_memory(folder, "two.jpg").unwrap().rating, 2);
+        assert_eq!(lookup_meta_in_memory(folder, "three.jpg").unwrap().rating, 4);
+
+        // Apply writes EXIF ratings to disk and clears pending flags
+        let applied = apply_pending_changes_inner(folder, folder, "").expect("apply");
+        assert_eq!(applied.ratings_applied, 2);
+        assert_eq!(applied.failed_count, 0);
         assert_eq!(read_exif_metadata(&folder.join("one.jpg")).rating, 2);
         assert_eq!(read_exif_metadata(&folder.join("two.jpg")).rating, 2);
         assert_eq!(read_exif_metadata(&folder.join("three.jpg")).rating, 4);
 
-        // Simulate a rename removing "one.jpg" -> prune_missing_cache_entries cleans it up
-        fs::rename(folder.join("one.jpg"), folder.join("one_renamed.jpg")).expect("rename");
-        let pruned = prune_missing_cache_entries(folder, "Test").expect("prune");
-        assert_eq!(pruned, 1);
+        drop_active_folder_if_matches(folder);
 
-        crate::cache::invalidate_readonly_conn(folder);
+        // Simulate an external rename removing "one.jpg" -> prune_missing_cache_entries cleans it up
+        fs::rename(folder.join("one.jpg"), folder.join("one_renamed.jpg")).expect("rename");
+        let pruned = prune_missing_cache_entries(folder).expect("prune");
+        assert_eq!(pruned, 1);
+    }
+
+    #[test]
+    fn stage_and_apply_pending_changes_end_to_end() {
+        let _lock = crate::cache::test_active_folder_lock();
+        let lib = tempfile::tempdir().expect("tempdir");
+        let album = lib.path().join("Weekend");
+        fs::create_dir_all(&album).expect("mkdir Weekend");
+
+        write_sample_jpeg(&album.join("a.jpg"), 160, 120);
+        write_sample_jpeg(&album.join("b.jpg"), 160, 120);
+        write_sample_jpeg(&album.join("c.jpg"), 160, 120);
+
+        build_folder_cache_atomic(&album, 1600, 80, false, || false).expect("build cache");
+        open_folder_into_memory(&album, "Weekend", 1600, 80, true).expect("open cache");
+
+        // Stage rate + rename + delete purely in memory
+        stage_rate_photo(&album, "Weekend", "a.jpg", 5, 1600, 80).expect("stage rate");
+        stage_rename_photo(&album, "Weekend", "a.jpg", "sunset_best.jpg", 1600, 80)
+            .expect("stage rename");
+        stage_delete_photo(&album, "Weekend", "b.jpg", true, 1600, 80).expect("stage delete");
+        // Verify validation rejects traversal and unsupported extension
+        assert!(stage_rename_photo(&album, "Weekend", "c.jpg", "../bad.jpg", 1600, 80).is_err());
+        assert!(stage_rename_photo(&album, "Weekend", "c.jpg", "notes.txt", 1600, 80).is_err());
+
+        // Disk files must still be completely untouched before Apply Changes
+        assert!(album.join("a.jpg").exists());
+        assert!(!album.join("sunset_best.jpg").exists());
+        assert!(album.join("b.jpg").exists());
+        assert_eq!(read_exif_metadata(&album.join("a.jpg")).rating, 0);
+
+        let res = apply_pending_changes_inner(lib.path(), &album, "Weekend").expect("apply");
+        assert_eq!(res.ratings_applied, 1);
+        assert_eq!(res.renames_applied, 1);
+        assert_eq!(res.deletes_applied, 1);
+        assert_eq!(res.failed_count, 0);
+
+        assert!(!album.join("a.jpg").exists());
+        assert!(album.join("sunset_best.jpg").exists());
+        assert_eq!(read_exif_metadata(&album.join("sunset_best.jpg")).rating, 5);
+        assert!(!album.join("b.jpg").exists());
+        assert_eq!(load_manifest(lib.path()).len(), 1);
+        assert!(snapshot_pending_ops(&album).is_empty());
+
+        // Cache file exists and reloads cleanly with renamed file & committed rating
+        drop_active_folder_if_matches(&album);
+        let reloaded = open_folder_into_memory(&album, "Weekend", 1600, 80, true).expect("reload");
+        assert_eq!(reloaded.total_in_folder, 2);
+        let best = reloaded
+            .records
+            .iter()
+            .find(|r| r.file_name == "sunset_best.jpg")
+            .expect("renamed record in cache");
+        assert_eq!(best.rating, 5);
+        assert!(best.pending_rating.is_none());
+        assert!(best.pending_file_name.is_none());
+
+        drop_active_folder_if_matches(&album);
+    }
+
+    #[test]
+    fn apply_swaps_and_case_only_rename_safely() {
+        let _lock = crate::cache::test_active_folder_lock();
+        let lib = tempfile::tempdir().expect("tempdir");
+        let album = lib.path().join("Swap");
+        fs::create_dir_all(&album).expect("mkdir Swap");
+
+        write_sample_jpeg(&album.join("x.jpg"), 100, 100);
+        write_sample_jpeg(&album.join("y.jpg"), 100, 100);
+        write_sample_jpeg(&album.join("z.jpg"), 100, 100);
+        write_exif_rating(&album.join("x.jpg"), 2).expect("rate x");
+        write_exif_rating(&album.join("y.jpg"), 4).expect("rate y");
+        write_exif_rating(&album.join("z.jpg"), 3).expect("rate z");
+
+        build_folder_cache_atomic(&album, 1600, 80, false, || false).expect("build cache");
+        open_folder_into_memory(&album, "Swap", 1600, 80, true).expect("open");
+
+        // Swap x.jpg <-> y.jpg via effective-name staging and do a case-only rename on z.jpg
+        stage_rename_photo(&album, "Swap", "x.jpg", "temp_x.jpg", 1600, 80).expect("x -> temp");
+        stage_rename_photo(&album, "Swap", "y.jpg", "x.jpg", 1600, 80).expect("y -> x");
+        stage_rename_photo(&album, "Swap", "x.jpg", "y.jpg", 1600, 80).expect("x -> y");
+        stage_rename_photo(&album, "Swap", "z.jpg", "Z.JPG", 1600, 80).expect("z -> Z");
+
+        let res = apply_pending_changes_inner(lib.path(), &album, "Swap").expect("apply");
+        assert_eq!(res.renames_applied, 3);
+        assert_eq!(res.failed_count, 0);
+        assert_eq!(read_exif_metadata(&album.join("x.jpg")).rating, 4);
+        assert_eq!(read_exif_metadata(&album.join("y.jpg")).rating, 2);
+        assert_eq!(read_exif_metadata(&album.join("Z.JPG")).rating, 3);
+        assert_eq!(lookup_meta_in_memory(&album, "x.jpg").unwrap().rating, 4);
+        assert_eq!(lookup_meta_in_memory(&album, "y.jpg").unwrap().rating, 2);
+        assert_eq!(lookup_meta_in_memory(&album, "Z.JPG").unwrap().rating, 3);
+
+        drop_active_folder_if_matches(&album);
     }
 
     #[test]

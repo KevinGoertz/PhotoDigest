@@ -1,4 +1,5 @@
 import {
+  Check,
   FilePenLine,
   Grid,
   Maximize2,
@@ -163,6 +164,14 @@ export default function App() {
   const [photos, setPhotos] = useState<CachedImageRecord[]>([]);
   const [totalInFolder, setTotalInFolder] = useState(0);
   const [dbSizeBytes, setDbSizeBytes] = useState(0);
+  const [cachedCount, setCachedCount] = useState(0);
+  const [isIndexing, setIsIndexing] = useState(false);
+  const [viewsLoaded, setViewsLoaded] = useState(true);
+  const [pendingCount, setPendingCount] = useState(0);
+  const [pendingDeleteCount, setPendingDeleteCount] = useState(0);
+  const [pendingRatingCount, setPendingRatingCount] = useState(0);
+  const [pendingRenameCount, setPendingRenameCount] = useState(0);
+  const [applyingChanges, setApplyingChanges] = useState(false);
   const [cacheVersion, setCacheVersion] = useState(1);
   const [loadingPhotos, setLoadingPhotos] = useState(true);
   const [folderError, setFolderError] = useState<string | null>(null);
@@ -248,6 +257,13 @@ export default function App() {
         setPhotos(visiblePhotos);
         setTotalInFolder(Math.max(0, res.totalInFolder - hiddenCount));
         setDbSizeBytes(res.dbSizeBytes);
+        setCachedCount(res.cachedCount ?? visiblePhotos.filter((p) => p.hasThumb !== false).length);
+        setIsIndexing(Boolean(res.indexing));
+        setViewsLoaded(res.viewsLoaded ?? true);
+        setPendingCount(res.pendingCount ?? 0);
+        setPendingDeleteCount(res.pendingDeleteCount ?? 0);
+        setPendingRatingCount(res.pendingRatingCount ?? 0);
+        setPendingRenameCount(res.pendingRenameCount ?? 0);
         setSelectedIndex(nextIndex);
       } catch (err) {
         if (reqId !== folderReqIdRef.current) return;
@@ -257,6 +273,13 @@ export default function App() {
         setPhotos([]);
         setTotalInFolder(0);
         setDbSizeBytes(0);
+        setCachedCount(0);
+        setIsIndexing(false);
+        setViewsLoaded(true);
+        setPendingCount(0);
+        setPendingDeleteCount(0);
+        setPendingRatingCount(0);
+        setPendingRenameCount(0);
         setSelectedIndex(0);
         setFolderError(msg);
         showToast(msg);
@@ -369,20 +392,14 @@ export default function App() {
     };
   }, [settingsOpen, scanStatus?.state]);
 
-  // Silently refresh the active folder's cached metadata/DB size while background scanning runs
-  // (and once when it completes) so the header `(X/Y cached)` count climbs live without flicker.
-  const prevScanStateRef = useRef<BackgroundScanStatus['state'] | undefined>(undefined);
+  // Fast in-memory polling (zero disk I/O) while the active folder's parallel workers
+  // generate thumbnails or stream cached view previews into RAM. Stops automatically when done.
   useEffect(() => {
-    const curState = scanStatus?.state;
-    const prevState = prevScanStateRef.current;
-    prevScanStateRef.current = curState;
-
     if (isRecycleBinSelected || !initializedRef.current) return;
-    const justFinished = prevState === 'scanning' && curState === 'complete';
-    if (curState !== 'scanning' && !justFinished) return;
+    if (!isIndexing && viewsLoaded) return;
 
     let active = true;
-    const silentRefresh = () => {
+    const pollActive = () => {
       const targetFolder = selectedFolder;
       const targetFilter = ratingFilter;
       const reqId = folderReqIdRef.current;
@@ -395,18 +412,29 @@ export default function App() {
           );
           const hiddenCount = res.photos.length - visiblePhotos.length;
           setDbSizeBytes((prev) => (prev === res.dbSizeBytes ? prev : res.dbSizeBytes));
+          setCachedCount(res.cachedCount ?? visiblePhotos.filter((p) => p.hasThumb !== false).length);
+          setIsIndexing(Boolean(res.indexing));
+          setViewsLoaded(res.viewsLoaded ?? true);
+          setPendingCount(res.pendingCount ?? 0);
+          setPendingDeleteCount(res.pendingDeleteCount ?? 0);
+          setPendingRatingCount(res.pendingRatingCount ?? 0);
+          setPendingRenameCount(res.pendingRenameCount ?? 0);
           setTotalInFolder((prev) => {
             const nextTotal = Math.max(0, res.totalInFolder - hiddenCount);
             return prev === nextTotal ? prev : nextTotal;
           });
+
           const prev = photosRef.current;
           let changed = prev.length !== visiblePhotos.length;
           if (!changed) {
             for (let i = 0; i < prev.length; i++) {
               if (
                 prev[i].fileName !== visiblePhotos[i].fileName ||
-                prev[i].updatedAt !== visiblePhotos[i].updatedAt ||
-                prev[i].cacheMaxEdge !== visiblePhotos[i].cacheMaxEdge
+                prev[i].hasThumb !== visiblePhotos[i].hasThumb ||
+                prev[i].hasView !== visiblePhotos[i].hasView ||
+                prev[i].rating !== visiblePhotos[i].rating ||
+                prev[i].pendingFileName !== visiblePhotos[i].pendingFileName ||
+                prev[i].updatedAt !== visiblePhotos[i].updatedAt
               ) {
                 changed = true;
                 break;
@@ -434,19 +462,23 @@ export default function App() {
         .catch(() => {});
     };
 
-    if (justFinished) {
-      silentRefresh();
-      return () => {
-        active = false;
-      };
-    }
-
-    const timer = window.setInterval(silentRefresh, 8000);
+    const timer = window.setInterval(pollActive, 300);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [scanStatus?.state, isRecycleBinSelected, selectedFolder, ratingFilter]);
+  }, [isIndexing, viewsLoaded, isRecycleBinSelected, selectedFolder, ratingFilter]);
+
+  // Refresh tree cache badges once when background scanning completes.
+  const prevScanStateRef = useRef<BackgroundScanStatus['state'] | undefined>(undefined);
+  useEffect(() => {
+    const curState = scanStatus?.state;
+    const prevState = prevScanStateRef.current;
+    prevScanStateRef.current = curState;
+    if (prevState === 'scanning' && curState === 'complete') {
+      void refreshTree(config.dirSortOrder);
+    }
+  }, [scanStatus?.state, config.dirSortOrder, refreshTree]);
 
   const handleStartScan = useCallback(async () => {
     try {
@@ -606,19 +638,35 @@ export default function App() {
         const res = await api.ratePhoto(selectedFolder, target.fileName, rating);
         setPhotos((prev) => {
           const updated = prev.map((p) =>
-            p.fileName === target.fileName ? { ...p, rating: res.exif.rating, exif: res.exif } : p
+            p.fileName === target.fileName
+              ? {
+                  ...p,
+                  rating: res.exif.rating,
+                  pendingRating: res.staged ? (rating === p.committedRating ? undefined : rating) : undefined,
+                  exif: res.exif,
+                }
+              : p
           );
           photosRef.current = updated;
           return updated;
         });
         setUndoCount((c) => c + 1);
-        showToast(
-          rating === 0
-            ? `Cleared rating on ${target.fileName}`
-            : `Rated ${target.fileName} · ${rating} star${rating === 1 ? '' : 's'} (EXIF & XMP)`
-        );
-        if (ratingFilter !== 'all') {
+        if (res.staged) {
           await loadFolder(selectedFolder, ratingFilter);
+          showToast(
+            rating === 0
+              ? `Staged clear rating on ${target.pendingFileName ?? target.fileName} — click Apply Changes to save`
+              : `Staged ${rating}★ on ${target.pendingFileName ?? target.fileName} — click Apply Changes to save`
+          );
+        } else {
+          showToast(
+            rating === 0
+              ? `Cleared rating on ${target.fileName}`
+              : `Rated ${target.fileName} · ${rating} star${rating === 1 ? '' : 's'} (EXIF & XMP)`
+          );
+          if (ratingFilter !== 'all') {
+            await loadFolder(selectedFolder, ratingFilter);
+          }
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to write rating');
@@ -627,6 +675,54 @@ export default function App() {
     },
     [selectedFolder, viewMode, ratingFilter, loadFolder, showToast, setSelectedIndexSync]
   );
+
+  const handleRenamePhoto = useCallback(
+    async (fileName: string, newFileName: string) => {
+      const trimmed = newFileName.trim();
+      if (!trimmed) return;
+      try {
+        const res = await api.renamePhoto(selectedFolder, fileName, trimmed);
+        setPhotos((prev) => {
+          const updated = prev.map((p) => (p.fileName === fileName ? { ...p, ...res.record } : p));
+          photosRef.current = updated;
+          return updated;
+        });
+        setUndoCount((c) => c + 1);
+        await loadFolder(selectedFolder, ratingFilter, fileName);
+        showToast(`Staged rename → ${res.record.pendingFileName ?? res.record.fileName}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Rename failed');
+        throw err;
+      }
+    },
+    [selectedFolder, ratingFilter, loadFolder, showToast]
+  );
+
+  const handleApplyChanges = useCallback(async () => {
+    if (applyingChanges || isRecycleBinSelected) return;
+    setApplyingChanges(true);
+    try {
+      const res = await api.applyChanges(selectedFolder);
+      deletedNamesRef.current.clear();
+      clearImageDataCache();
+      setCacheVersion((v) => v + 1);
+      await Promise.all([
+        loadFolder(selectedFolder, ratingFilter),
+        refreshTree(config.dirSortOrder),
+        refreshUndoCount(),
+      ]);
+      const parts: string[] = [];
+      if (res.ratingsApplied > 0) parts.push(`${res.ratingsApplied} rating${res.ratingsApplied === 1 ? '' : 's'}`);
+      if (res.renamesApplied > 0) parts.push(`${res.renamesApplied} rename${res.renamesApplied === 1 ? '' : 's'}`);
+      if (res.deletesApplied > 0) parts.push(`${res.deletesApplied} delete${res.deletesApplied === 1 ? '' : 's'}`);
+      const summary = parts.length > 0 ? `Applied: ${parts.join(', ')}` : 'Cache saved to disk';
+      showToast(res.failedCount > 0 ? `${summary} (${res.failedCount} failed)` : summary);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to apply changes');
+    } finally {
+      setApplyingChanges(false);
+    }
+  }, [applyingChanges, isRecycleBinSelected, selectedFolder, ratingFilter, config.dirSortOrder, loadFolder, refreshTree, refreshUndoCount, showToast]);
 
   const handleDeleteCurrent = useCallback(async () => {
     const curPhotos = photosRef.current;
@@ -654,10 +750,16 @@ export default function App() {
     setTreeRoot((prev) => (prev ? updateFolderCount(prev, activeFolder, -1) : prev));
 
     try {
-      await api.deletePhoto(activeFolder, target.fileName);
+      const res = await api.deletePhoto(activeFolder, target.fileName);
       setUndoCount((c) => c + 1);
-      setRecycleBinCount((c) => c + 1);
-      showToast(`Moved ${target.fileName} to .recycle_bin — press Backspace to undo`);
+      if (res.staged) {
+        setPendingCount((c) => c + 1);
+        setPendingDeleteCount((c) => c + 1);
+        showToast(`Staged delete for ${target.pendingFileName ?? target.fileName} — click Apply Changes or Backspace`);
+      } else {
+        setRecycleBinCount((c) => c + 1);
+        showToast(`Moved ${target.fileName} to .recycle_bin — press Backspace to undo`);
+      }
     } catch (err) {
       deletedNamesRef.current.delete(key);
       setTreeRoot((prev) => (prev ? updateFolderCount(prev, activeFolder, 1) : prev));
@@ -686,7 +788,9 @@ export default function App() {
       await loadFolder(targetFolder, 'all', res.fileName);
 
       if (res.action?.type === 'delete') {
-        showToast(`Restored ${res.fileName} from .recycle_bin`);
+        showToast(res.action.recycleId ? `Restored ${res.fileName} from .recycle_bin` : `Unstaged delete for ${res.fileName}`);
+      } else if (res.action?.type === 'rename') {
+        showToast(`Reverted name on ${res.fileName}`);
       } else {
         showToast(
           `Reverted ${res.fileName} to ${res.restoredRating === 0 ? 'unrated' : `${res.restoredRating}★`}`
@@ -885,24 +989,20 @@ export default function App() {
               <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
                 {photos.length} photo{photos.length === 1 ? '' : 's'}
               </span>
-              {dbSizeBytes > 0 && (() => {
-                const cachedFreshCount = photos.filter(
-                  (p) => p.updatedAt > 0 && p.cacheMaxEdge === config.viewMaxEdge
-                ).length;
-                const isPartial = photos.length > 0 && cachedFreshCount < photos.length;
-                return (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      className="font-mono tabular-nums whitespace-nowrap shrink-0"
-                      title="Per-directory SQLite cache size and cached photo count at current resolution"
-                    >
-                      cache {formatFileSize(dbSizeBytes)}
-                      {isPartial ? ` (${cachedFreshCount}/${photos.length} cached)` : ''}
-                    </span>
-                  </>
-                );
-              })()}
+              {(dbSizeBytes > 0 || isIndexing) && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className="font-mono tabular-nums whitespace-nowrap shrink-0"
+                    title="Per-directory binary cache file (photodigest.cache) size and indexed photo count"
+                  >
+                    {dbSizeBytes > 0 ? `cache ${formatFileSize(dbSizeBytes)}` : 'indexing'}
+                    {(isIndexing || (totalInFolder > 0 && cachedCount < totalInFolder))
+                      ? ` (${cachedCount}/${totalInFolder} cached)`
+                      : ''}
+                  </span>
+                </>
+              )}
             </>
           )}
         </div>
@@ -1053,11 +1153,25 @@ export default function App() {
             )}
 
             <div className="flex items-center gap-2 shrink-0">
+              {!isRecycleBinSelected && pendingCount > 0 && (
+                <button
+                  type="button"
+                  disabled={applyingChanges}
+                  onClick={handleApplyChanges}
+                  title={`Write pending changes to disk (${pendingRatingCount} rating${pendingRatingCount === 1 ? '' : 's'}, ${pendingRenameCount} rename${pendingRenameCount === 1 ? '' : 's'}, ${pendingDeleteCount} delete${pendingDeleteCount === 1 ? '' : 's'}) and save photodigest.cache`}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  {applyingChanges ? 'Applying…' : 'Apply Changes'}
+                  <span className="font-mono text-[11px] tabular-nums opacity-90">({pendingCount})</span>
+                </button>
+              )}
+
               {undoCount > 0 && (
                 <button
                   type="button"
                   onClick={handleUndo}
-                  title="Undo last rating or delete (Backspace)"
+                  title="Undo last rating, rename, or delete (Backspace)"
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] transition-colors whitespace-nowrap shrink-0"
                 >
                   <Undo2 className="w-3.5 h-3.5" />
@@ -1125,6 +1239,7 @@ export default function App() {
               onPrev={() => setSelectedIndexSync((prev) => Math.max(0, prev - 1))}
               onNext={() => setSelectedIndexSync((prev) => Math.min(Math.max(0, photosRef.current.length - 1), prev + 1))}
               onRate={(r) => handleRatePhoto(selectedIndexRef.current, r, true)}
+              onRename={(fileName, nextName) => handleRenamePhoto(fileName, nextName)}
               onDelete={handleDeleteCurrent}
               onUndo={handleUndo}
               onBackToGrid={() => setViewMode('grid')}
