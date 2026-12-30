@@ -346,6 +346,11 @@ export default function App() {
     }
   }, [showToast]);
 
+  // Sync browser/tab title with app version
+  useEffect(() => {
+    document.title = `PhotoDigest v${__APP_VERSION__}`;
+  }, []);
+
   // Initial load
   useEffect(() => {
     if (initializedRef.current) return;
@@ -1072,9 +1077,15 @@ export default function App() {
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Clean 3-zone Top Bar */}
       <header className="h-12 px-4 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-8 shrink-0">
-        <div className="flex items-center gap-3 min-w-0 shrink-0">
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
           <span className="font-display font-bold text-[15px] tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0">
             PhotoDigest
+          </span>
+          <span
+            className="font-mono text-[11px] font-medium text-[var(--text-muted)] tabular-nums whitespace-nowrap shrink-0"
+            title={`PhotoDigest version ${__APP_VERSION__}`}
+          >
+            v{__APP_VERSION__}
           </span>
         </div>
 

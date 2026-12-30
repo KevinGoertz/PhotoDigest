@@ -9,9 +9,18 @@ mod exif;
 mod perf_log;
 mod scanner;
 
+use tauri::Manager;
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let version = &app.package_info().version;
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_title(&format!("PhotoDigest v{version}"));
+            }
+            Ok(())
+        })
         .register_asynchronous_uri_scheme_protocol("pdimg", |_ctx, request, responder| {
             let path = request.uri().path().to_string();
             let query = request.uri().query().unwrap_or("").to_string();

@@ -4,8 +4,25 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+function readAppVersion(): string {
+  try {
+    const confPath = path.resolve(__dirname, 'src-tauri/tauri.conf.json');
+    const parsed = JSON.parse(fs.readFileSync(confPath, 'utf-8')) as {version?: string};
+    if (typeof parsed.version === 'string' && parsed.version.trim().length > 0) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fallback if tauri.conf.json is unavailable
+  }
+  return '0.1.0';
+}
+
 export default defineConfig(() => {
+  const appVersion = readAppVersion();
   return {
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+    },
     plugins: [
       react(),
       tailwindcss(),
