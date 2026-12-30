@@ -534,6 +534,7 @@ export async function getFolderPhotos(
   dbSizeBytes: number;
   rebuiltCount: number;
   cacheMaxEdge: number;
+  ratingCounts: number[];
 }> {
   const cfg = loadConfig();
   const { absPath, relPosix } = resolveSafeFolder(cfg.libraryPath, relativeFolder);
@@ -548,6 +549,12 @@ export async function getFolderPhotos(
     cfg.thumbQuality
   );
 
+  const ratingCounts = [0, 0, 0, 0, 0, 0];
+  for (const r of records) {
+    const bucket = Math.max(0, Math.min(5, Math.round(r.rating)));
+    ratingCounts[bucket] += 1;
+  }
+
   const filterSet = parseRatingFilter(ratingFilter);
   const filtered = filterSet === null ? records : records.filter((r) => filterSet.has(r.rating));
 
@@ -558,6 +565,7 @@ export async function getFolderPhotos(
     dbSizeBytes,
     rebuiltCount,
     cacheMaxEdge: cfg.viewMaxEdge,
+    ratingCounts,
   };
 }
 

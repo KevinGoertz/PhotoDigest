@@ -59,12 +59,12 @@ pub fn needs_orientation_rebake(exif: &ExifMetadata) -> bool {
     !exif.orientation_baked && matches!(exif.orientation, Some(2..=8))
 }
 
-/// Parallel worker count scaled to host CPU cores (2..=8) so uncached 500-photo folders
-/// saturate both CPU decode and SMB read pipelining instead of stalling single-threaded.
+/// Parallel worker count scaled to host CPU cores (2..=16) so uncached folders
+/// saturate both CPU decode and SMB/network read pipelining instead of stalling.
 pub fn recommended_worker_count() -> usize {
     thread::available_parallelism()
-        .map(|n| n.get().saturating_sub(1).clamp(2, 8))
-        .unwrap_or(6)
+        .map(|n| n.get().saturating_sub(1).clamp(2, 16))
+        .unwrap_or(8)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +230,7 @@ pub struct FolderSnapshot {
     pub pending_rating_count: usize,
     pub pending_rename_count: usize,
     pub cached_count: usize,
+    pub rating_counts: [usize; 6],
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +245,7 @@ struct ActiveFolderState {
     dir_path: PathBuf,
     rel_label: String,
     target_max_edge: u32,
+    requested_max_edge: u32,
     generation: u64,
     change_rev: u64,
     db_size_bytes: u64,
@@ -296,13 +298,19 @@ impl ActiveFolderState {
             self.pending_counts();
         let mut records = Vec::with_capacity(self.entries.len());
         let mut cached_count = 0usize;
+        let mut rating_counts = [0usize; 6];
+        let mut total_in_folder = 0usize;
         for e in &self.entries {
             if e.thumb_small.as_ref().map(|b| !b.is_empty()).unwrap_or(false) {
                 cached_count += 1;
             }
+            if !e.pending_delete {
+                total_in_folder += 1;
+                let r = e.effective_rating().min(5) as usize;
+                rating_counts[r] += 1;
+            }
             records.push(e.to_record());
         }
-        let total_in_folder = self.entries.iter().filter(|e| !e.pending_delete).count();
         FolderSnapshot {
             records,
             total_in_folder,
@@ -315,6 +323,7 @@ impl ActiveFolderState {
             pending_rating_count,
             pending_rename_count,
             cached_count,
+            rating_counts,
         }
     }
 }
@@ -358,6 +367,16 @@ fn is_active_generation(generation: u64) -> bool {
 pub fn is_active_folder_path(dir_path: &Path) -> bool {
     let guard = active_folder().read().unwrap_or_else(|e| e.into_inner());
     guard.as_ref().map(|s| s.dir_path == dir_path).unwrap_or(false)
+}
+
+/// Returns true while the currently open folder is still decoding thumbnails or streaming views,
+/// so the background scanner yields SMB bandwidth and CPU cores to the foreground folder.
+pub fn is_active_folder_indexing() -> bool {
+    let guard = active_folder().read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .map(|s| s.indexing || !s.views_loaded)
+        .unwrap_or(false)
 }
 
 fn now_ms() -> i64 {
@@ -1045,35 +1064,76 @@ fn spawn_active_folder_indexer(
                             break;
                         };
                         let full = dir_ref.join(file_name);
-                        match decode_and_encode_entry(&full, file_name, *fsize, *mtime, max_edge, quality) {
-                            Ok(encoded) => {
+                        // Two-phase per photo: decode once, publish `thumb_small` + EXIF right away
+                        // so grid tiles render immediately, then encode `thumb_view` for the viewer.
+                        let decode_res = (|| -> Result<(DynamicImage, ExifMetadata, String, Vec<u8>), String> {
+                            let bytes = fs::read(&full).map_err(|e| format!("Read failed: {e}"))?;
+                            let mut exif = read_exif_metadata_from_bytes(&full, &bytes);
+                            let raw_img = image::load_from_memory(&bytes)
+                                .map_err(|e| format!("Decode failed: {e}"))?;
+                            let img = apply_exif_orientation(raw_img, exif.orientation);
+                            exif.orientation_baked = true;
+                            let thumb_small =
+                                encode_resized_jpeg(&img, SMALL_THUMB_MAX_EDGE, SMALL_THUMB_QUALITY)?;
+                            let date_taken = exif.date_time_original.clone().unwrap_or_else(|| {
+                                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(*mtime)
+                                    .map(|d| d.to_rfc3339())
+                                    .unwrap_or_default()
+                            });
+                            Ok((img, exif, date_taken, thumb_small))
+                        })();
+
+                        match decode_res {
+                            Ok((img, exif, date_taken, thumb_small)) => {
                                 if !is_active_generation(generation) {
                                     break;
                                 }
-                                let mut guard = active_folder().write().unwrap_or_else(|e| e.into_inner());
-                                if let Some(ref mut state) = *guard {
-                                    if state.generation != generation {
+                                let (width, height) = (img.width(), img.height());
+                                let updated_at = now_ms();
+                                // Phase 1: publish small thumbnail immediately before encoding view!
+                                {
+                                    let mut guard = active_folder().write().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(ref mut state) = *guard {
+                                        if state.generation != generation {
+                                            break;
+                                        }
+                                        if let Some(&pos) = state.index_by_name.get(file_name) {
+                                            let slot = &mut state.entries[pos];
+                                            slot.file_size = *fsize;
+                                            slot.modified_at = *mtime;
+                                            // Never clobber an in-memory staged rating/rename/delete!
+                                            if slot.pending_rating.is_none() {
+                                                slot.rating = exif.rating;
+                                            }
+                                            slot.width = width;
+                                            slot.height = height;
+                                            slot.date_taken = date_taken;
+                                            slot.exif = exif;
+                                            slot.cache_max_edge = max_edge;
+                                            slot.updated_at = updated_at;
+                                            slot.thumb_small = Some(thumb_small);
+                                            state.dirty_cache = true;
+                                            state.change_rev = state.change_rev.wrapping_add(1);
+                                        }
+                                    }
+                                }
+
+                                // Phase 2: encode larger view preview without holding any lock.
+                                if let Ok(thumb_view) = encode_resized_jpeg(&img, max_edge, quality) {
+                                    if !is_active_generation(generation) {
                                         break;
                                     }
-                                    if let Some(&pos) = state.index_by_name.get(file_name) {
-                                        let slot = &mut state.entries[pos];
-                                        slot.file_size = encoded.file_size;
-                                        slot.modified_at = encoded.modified_at;
-                                        // Never clobber an in-memory staged rating/rename/delete!
-                                        if slot.pending_rating.is_none() {
-                                            slot.rating = encoded.rating;
+                                    let mut guard = active_folder().write().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(ref mut state) = *guard {
+                                        if state.generation != generation {
+                                            break;
                                         }
-                                        slot.width = encoded.width;
-                                        slot.height = encoded.height;
-                                        slot.date_taken = encoded.date_taken;
-                                        slot.exif = encoded.exif;
-                                        slot.cache_max_edge = encoded.cache_max_edge;
-                                        slot.updated_at = encoded.updated_at;
-                                        slot.thumb_small = encoded.thumb_small;
-                                        slot.thumb_view = encoded.thumb_view;
-                                        state.dirty_cache = true;
-                                        state.change_rev = state.change_rev.wrapping_add(1);
-                                        done_ok.fetch_add(1, Ordering::Relaxed);
+                                        if let Some(&pos) = state.index_by_name.get(file_name) {
+                                            state.entries[pos].thumb_view = Some(thumb_view);
+                                            state.dirty_cache = true;
+                                            state.change_rev = state.change_rev.wrapping_add(1);
+                                            done_ok.fetch_add(1, Ordering::Relaxed);
+                                        }
                                     }
                                 }
                             }
@@ -1134,7 +1194,7 @@ pub fn open_folder_into_memory(
     if !force_reload {
         let guard = active_folder().read().unwrap_or_else(|e| e.into_inner());
         if let Some(ref state) = *guard {
-            if state.dir_path == dir_path && state.target_max_edge == target_max_edge {
+            if state.dir_path == dir_path && state.requested_max_edge == target_max_edge {
                 return Ok(state.snapshot_all());
             }
         }
@@ -1195,6 +1255,7 @@ pub fn open_folder_into_memory(
             } else {
                 target_max_edge
             },
+            requested_max_edge: target_max_edge,
             generation,
             change_rev: 0,
             db_size_bytes: partial.db_size_bytes,
@@ -1228,6 +1289,7 @@ pub fn open_folder_into_memory(
             dir_path: dir_path.to_path_buf(),
             rel_label: rel_label.to_string(),
             target_max_edge,
+            requested_max_edge: target_max_edge,
             generation,
             change_rev: 0,
             db_size_bytes: 0,
@@ -2018,5 +2080,35 @@ mod tests {
         fs::rename(dir.path().join("two.jpg"), dir.path().join("two_gone.jpg")).expect("ext rename");
         let pruned = prune_missing_cache_entries(dir.path()).expect("prune");
         assert_eq!(pruned, 1);
+    }
+
+    #[test]
+    fn rating_counts_and_requested_max_edge_reuse() {
+        let _lock = test_active_folder_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("a.jpg"), sample_jpeg_bytes(160, 120)).expect("write a");
+        fs::write(dir.path().join("b.jpg"), sample_jpeg_bytes(160, 120)).expect("write b");
+
+        // Build cache with max_edge=1200, then open requesting max_edge=1600.
+        build_folder_cache_atomic(dir.path(), 1200, 80, false, || false).expect("build");
+        let snap1 = open_folder_into_memory(dir.path(), "edge_test", 1600, 80, true).expect("open");
+        assert_eq!(snap1.rating_counts, [2, 0, 0, 0, 0, 0]);
+        assert_eq!(snap1.total_in_folder, 2);
+
+        // Stage a rating and verify the active-folder fast path reuses RAM even though
+        // file header target_max_edge (1200) != requested_max_edge (1600).
+        stage_rate_photo(dir.path(), "edge_test", "a.jpg", 5, 1600, 80).expect("rate a");
+        let snap2 = open_folder_into_memory(dir.path(), "edge_test", 1600, 80, false).expect("reopen");
+        assert_eq!(snap2.rating_counts, [1, 0, 0, 0, 0, 1]);
+        assert_eq!(snap2.pending_rating_count, 1);
+
+        // Staged delete removes the photo from total_in_folder and rating_counts.
+        stage_delete_photo(dir.path(), "edge_test", "b.jpg", true, 1600, 80).expect("del b");
+        let snap3 = open_folder_into_memory(dir.path(), "edge_test", 1600, 80, false).expect("reopen2");
+        assert_eq!(snap3.rating_counts, [0, 0, 0, 0, 0, 1]);
+        assert_eq!(snap3.total_in_folder, 1);
+        assert!(!is_active_folder_indexing());
+
+        drop_active_folder_if_matches(dir.path());
     }
 }

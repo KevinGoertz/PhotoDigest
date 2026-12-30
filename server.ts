@@ -177,6 +177,18 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Progress endpoint for Apply Changes countdown parity
+  app.get('/api/folder/apply-progress', (_req: Request, res: Response) => {
+    res.json({
+      active: false,
+      done: 0,
+      total: 0,
+      phase: 'idle',
+      startedAtMs: 0,
+      etaSeconds: 0,
+    });
+  });
+
   // Run configured Python bulk-rename script against current folder or entire library
   app.post('/api/rename', async (req: Request, res: Response) => {
     try {

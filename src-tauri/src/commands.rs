@@ -87,6 +87,64 @@ pub struct FolderPhotosResponse {
     pub pending_rating_count: usize,
     pub pending_rename_count: usize,
     pub cached_count: usize,
+    pub rating_counts: [usize; 6],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyProgress {
+    pub active: bool,
+    pub done: usize,
+    pub total: usize,
+    /// One of: "idle" | "deleting" | "rating" | "renaming" | "saving" | "done"
+    pub phase: String,
+    pub started_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<f32>,
+}
+
+fn apply_progress_store() -> &'static Mutex<ApplyProgress> {
+    static STORE: OnceLock<Mutex<ApplyProgress>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        Mutex::new(ApplyProgress {
+            phase: "idle".into(),
+            ..Default::default()
+        })
+    })
+}
+
+fn set_apply_progress(done: usize, total: usize, phase: &str, started_at_ms: i64, active: bool) {
+    let eta_seconds = if !active {
+        Some(0.0)
+    } else if done == 0 || total == 0 {
+        None
+    } else if done >= total {
+        Some(0.0)
+    } else {
+        let elapsed_s = (now_ms().saturating_sub(started_at_ms)).max(1) as f64 / 1000.0;
+        let rate = done as f64 / elapsed_s;
+        let rem = total.saturating_sub(done) as f64 / rate.max(0.0001);
+        Some(rem.max(0.0) as f32)
+    };
+    let mut guard = apply_progress_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = ApplyProgress {
+        active,
+        done,
+        total,
+        phase: phase.to_string(),
+        started_at_ms,
+        eta_seconds,
+    };
+}
+
+#[tauri::command]
+pub fn get_apply_progress() -> ApplyProgress {
+    let guard = apply_progress_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.clone()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -708,6 +766,7 @@ pub async fn list_folder_photos(
             pending_rating_count: snap.pending_rating_count,
             pending_rename_count: snap.pending_rename_count,
             cached_count: snap.cached_count,
+            rating_counts: snap.rating_counts,
         })
     })
     .await
@@ -1364,8 +1423,37 @@ fn apply_pending_changes_inner(
 
     // 1. Apply staged deletes (move into .recycle_bin, writing manifest.json once at the end)
     let delete_ops: Vec<_> = ops.iter().filter(|op| op.pending_delete).collect();
+    let total_rate_ops = ops
+        .iter()
+        .filter(|op| !op.pending_delete && op.pending_rating.is_some())
+        .count();
+    let total_rename_ops = ops
+        .iter()
+        .filter(|op| !op.pending_delete && op.pending_file_name.is_some())
+        .count();
+    // +1 step for atomic cache write at the end
+    let total_steps = delete_ops.len() + total_rate_ops + total_rename_ops + 1;
+    let started_at_ms = now_ms();
+    let mut done_steps = 0usize;
+    let initial_phase = if !delete_ops.is_empty() {
+        "deleting"
+    } else if total_rate_ops > 0 {
+        "rating"
+    } else if total_rename_ops > 0 {
+        "renaming"
+    } else {
+        "saving"
+    };
+    set_apply_progress(0, total_steps, initial_phase, started_at_ms, true);
+
     if !delete_ops.is_empty() {
-        let bin = ensure_recycle_bin(lib_root)?;
+        let bin = match ensure_recycle_bin(lib_root) {
+            Ok(b) => b,
+            Err(e) => {
+                set_apply_progress(total_steps, total_steps, "done", started_at_ms, false);
+                return Err(e);
+            }
+        };
         let mut manifest = load_manifest(lib_root);
         let mut manifest_dirty = false;
         let base_ts = now_ms();
@@ -1375,6 +1463,8 @@ fn apply_pending_changes_inner(
             if !src.exists() {
                 commit_applied_delete(abs_dir, &op.original_file_name);
                 committed_delete_names.insert(op.original_file_name.clone());
+                done_steps += 1;
+                set_apply_progress(done_steps, total_steps, "deleting", started_at_ms, true);
                 continue;
             }
             let file_size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
@@ -1411,9 +1501,14 @@ fn apply_pending_changes_inner(
                     errors.push(format!("Delete {} failed: {e}", op.original_file_name));
                 }
             }
+            done_steps += 1;
+            set_apply_progress(done_steps, total_steps, "deleting", started_at_ms, true);
         }
         if manifest_dirty {
-            save_manifest(lib_root, &manifest)?;
+            if let Err(e) = save_manifest(lib_root, &manifest) {
+                set_apply_progress(total_steps, total_steps, "done", started_at_ms, false);
+                return Err(e);
+            }
         }
     }
 
@@ -1459,6 +1554,8 @@ fn apply_pending_changes_inner(
                 errors.push(format!("Rate {} failed: {e}", op.original_file_name));
             }
         }
+        done_steps += 1;
+        set_apply_progress(done_steps, total_steps, "rating", started_at_ms, true);
     }
 
     // 3. Apply staged renames via safe two-phase temp rename (handles swaps and Windows case-only renames)
@@ -1544,15 +1641,19 @@ fn apply_pending_changes_inner(
                     errors.push(format!("Rename {old_name} -> {new_name} failed: {e}"));
                 }
             }
+            done_steps += 1;
+            set_apply_progress(done_steps, total_steps, "renaming", started_at_ms, true);
         }
         commit_applied_renames_batch(abs_dir, &applied_pairs);
     }
 
     // 4. Write the updated binary cache file atomically
+    set_apply_progress(done_steps, total_steps, "saving", started_at_ms, true);
     if let Err(e) = flush_active_folder_force(abs_dir) {
         failed_count += 1;
         errors.push(format!("Cache flush warning: {e}"));
     }
+    set_apply_progress(total_steps, total_steps, "done", started_at_ms, false);
 
     // 5. Remove committed staged undo actions for this folder
     if !committed_delete_names.is_empty()
@@ -2473,6 +2574,13 @@ mod tests {
         assert_eq!(lookup_meta_in_memory(&album, "x.jpg").unwrap().rating, 4);
         assert_eq!(lookup_meta_in_memory(&album, "y.jpg").unwrap().rating, 2);
         assert_eq!(lookup_meta_in_memory(&album, "Z.JPG").unwrap().rating, 3);
+
+        let prog = get_apply_progress();
+        assert!(!prog.active);
+        assert_eq!(prog.phase, "done");
+        assert_eq!(prog.done, prog.total);
+        assert!(prog.total >= 1);
+        assert_eq!(prog.eta_seconds, Some(0.0));
 
         drop_active_folder_if_matches(&album);
     }

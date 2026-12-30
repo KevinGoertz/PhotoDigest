@@ -35,6 +35,7 @@ fn main() {
             commands::rename_photo,
             commands::delete_photo,
             commands::apply_pending_changes,
+            commands::get_apply_progress,
             commands::undo_last_action,
             commands::get_undo_history,
             commands::list_recycle_bin,

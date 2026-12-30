@@ -25,6 +25,7 @@ import { useTheme } from './hooks/useTheme';
 import { RATING_GUIDES, getRatingFilterTooltip, serializeRatingFilter } from './ratings';
 import {
   AppConfig,
+  ApplyProgress,
   BackgroundScanStatus,
   CachedImageRecord,
   DirectoryNode,
@@ -163,6 +164,7 @@ export default function App() {
 
   const [photos, setPhotos] = useState<CachedImageRecord[]>([]);
   const [totalInFolder, setTotalInFolder] = useState(0);
+  const [ratingCounts, setRatingCounts] = useState<number[]>([0, 0, 0, 0, 0, 0]);
   const [dbSizeBytes, setDbSizeBytes] = useState(0);
   const [cachedCount, setCachedCount] = useState(0);
   const [isIndexing, setIsIndexing] = useState(false);
@@ -172,10 +174,13 @@ export default function App() {
   const [pendingRatingCount, setPendingRatingCount] = useState(0);
   const [pendingRenameCount, setPendingRenameCount] = useState(0);
   const [applyingChanges, setApplyingChanges] = useState(false);
+  const [applyProgress, setApplyProgress] = useState<ApplyProgress | null>(null);
+  const [applyCountdownSec, setApplyCountdownSec] = useState<number | null>(null);
   const [cacheVersion, setCacheVersion] = useState(1);
   const [loadingPhotos, setLoadingPhotos] = useState(true);
   const [folderError, setFolderError] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [scrollTarget, setScrollTarget] = useState<{ fileName: string; tick: number } | null>(null);
   const [showExif, setShowExif] = useState(true);
 
   const [recycleItems, setRecycleItems] = useState<RecycleBinEntry[]>([]);
@@ -256,6 +261,9 @@ export default function App() {
         selectedIndexRef.current = nextIndex;
         setPhotos(visiblePhotos);
         setTotalInFolder(Math.max(0, res.totalInFolder - hiddenCount));
+        if (res.ratingCounts && res.ratingCounts.length === 6) {
+          setRatingCounts(res.ratingCounts);
+        }
         setDbSizeBytes(res.dbSizeBytes);
         setCachedCount(res.cachedCount ?? visiblePhotos.filter((p) => p.hasThumb !== false).length);
         setIsIndexing(Boolean(res.indexing));
@@ -272,6 +280,7 @@ export default function App() {
         selectedIndexRef.current = 0;
         setPhotos([]);
         setTotalInFolder(0);
+        setRatingCounts([0, 0, 0, 0, 0, 0]);
         setDbSizeBytes(0);
         setCachedCount(0);
         setIsIndexing(false);
@@ -392,13 +401,20 @@ export default function App() {
     };
   }, [settingsOpen, scanStatus?.state]);
 
-  // Fast in-memory polling (zero disk I/O) while the active folder's parallel workers
-  // generate thumbnails or stream cached view previews into RAM. Stops automatically when done.
+  // Non-overlapping live polling while the active folder's parallel workers generate thumbnails
+  // (150ms cadence so each thumbnail appears as soon as it is ready) or stream views into RAM.
   useEffect(() => {
     if (isRecycleBinSelected || !initializedRef.current) return;
     if (!isIndexing && viewsLoaded) return;
 
     let active = true;
+    let timerId: number | null = null;
+
+    const scheduleNext = (delayMs: number) => {
+      if (!active) return;
+      timerId = window.setTimeout(pollActive, delayMs);
+    };
+
     const pollActive = () => {
       const targetFolder = selectedFolder;
       const targetFilter = ratingFilter;
@@ -413,12 +429,20 @@ export default function App() {
           const hiddenCount = res.photos.length - visiblePhotos.length;
           setDbSizeBytes((prev) => (prev === res.dbSizeBytes ? prev : res.dbSizeBytes));
           setCachedCount(res.cachedCount ?? visiblePhotos.filter((p) => p.hasThumb !== false).length);
-          setIsIndexing(Boolean(res.indexing));
-          setViewsLoaded(res.viewsLoaded ?? true);
+          const stillIndexing = Boolean(res.indexing);
+          const viewsReady = res.viewsLoaded ?? true;
+          setIsIndexing(stillIndexing);
+          setViewsLoaded(viewsReady);
           setPendingCount(res.pendingCount ?? 0);
           setPendingDeleteCount(res.pendingDeleteCount ?? 0);
           setPendingRatingCount(res.pendingRatingCount ?? 0);
           setPendingRenameCount(res.pendingRenameCount ?? 0);
+          if (res.ratingCounts && res.ratingCounts.length === 6) {
+            const nextCounts = res.ratingCounts;
+            setRatingCounts((prev) =>
+              prev.every((v, i) => v === nextCounts[i]) ? prev : nextCounts
+            );
+          }
           setTotalInFolder((prev) => {
             const nextTotal = Math.max(0, res.totalInFolder - hiddenCount);
             return prev === nextTotal ? prev : nextTotal;
@@ -441,33 +465,74 @@ export default function App() {
               }
             }
           }
-          if (!changed) return;
-          const curName = prev[selectedIndexRef.current]?.fileName;
-          photosRef.current = visiblePhotos;
-          setPhotos(visiblePhotos);
-          if (curName) {
-            const keptIdx = visiblePhotos.findIndex((p) => p.fileName === curName);
-            const nextIdx =
-              keptIdx >= 0
-                ? keptIdx
-                : visiblePhotos.length === 0
-                ? 0
-                : Math.min(selectedIndexRef.current, visiblePhotos.length - 1);
-            if (nextIdx !== selectedIndexRef.current) {
-              selectedIndexRef.current = nextIdx;
-              setSelectedIndex(nextIdx);
+          if (changed) {
+            const curName = prev[selectedIndexRef.current]?.fileName;
+            photosRef.current = visiblePhotos;
+            setPhotos(visiblePhotos);
+            if (curName) {
+              const keptIdx = visiblePhotos.findIndex((p) => p.fileName === curName);
+              const nextIdx =
+                keptIdx >= 0
+                  ? keptIdx
+                  : visiblePhotos.length === 0
+                  ? 0
+                  : Math.min(selectedIndexRef.current, visiblePhotos.length - 1);
+              if (nextIdx !== selectedIndexRef.current) {
+                selectedIndexRef.current = nextIdx;
+                setSelectedIndex(nextIdx);
+              }
             }
+          }
+          if (stillIndexing || !viewsReady) {
+            scheduleNext(stillIndexing ? 150 : 250);
+          }
+        })
+        .catch(() => {
+          scheduleNext(400);
+        });
+    };
+
+    scheduleNext(isIndexing ? 120 : 200);
+    return () => {
+      active = false;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [isIndexing, viewsLoaded, isRecycleBinSelected, selectedFolder, ratingFilter]);
+
+  // Poll Apply Changes progress + tick countdown smoothly toward 0s while writing to disk.
+  useEffect(() => {
+    if (!applyingChanges) {
+      setApplyProgress(null);
+      setApplyCountdownSec(null);
+      return;
+    }
+
+    let active = true;
+    const poll = () => {
+      api
+        .getApplyProgress()
+        .then((p) => {
+          if (!active) return;
+          setApplyProgress(p);
+          if (typeof p.etaSeconds === 'number' && Number.isFinite(p.etaSeconds)) {
+            setApplyCountdownSec(Math.max(0, Math.ceil(p.etaSeconds)));
           }
         })
         .catch(() => {});
     };
 
-    const timer = window.setInterval(pollActive, 300);
+    poll();
+    const pollTimer = window.setInterval(poll, 200);
+    const tickTimer = window.setInterval(() => {
+      setApplyCountdownSec((prev) => (prev !== null && prev > 0 ? prev - 1 : prev));
+    }, 1000);
+
     return () => {
       active = false;
-      window.clearInterval(timer);
+      window.clearInterval(pollTimer);
+      window.clearInterval(tickTimer);
     };
-  }, [isIndexing, viewsLoaded, isRecycleBinSelected, selectedFolder, ratingFilter]);
+  }, [applyingChanges]);
 
   // Refresh tree cache badges once when background scanning completes.
   const prevScanStateRef = useRef<BackgroundScanStatus['state'] | undefined>(undefined);
@@ -503,6 +568,7 @@ export default function App() {
     (folderPath: string) => {
       clearImageDataCache();
       setIsRecycleBinSelected(false);
+      setViewMode('grid');
       setSelectedFolder(folderPath);
       setSelectedIndexSync(0);
       loadFolder(folderPath, ratingFilter);
@@ -618,6 +684,16 @@ export default function App() {
       if (!target) return;
 
       // Optimistic local state update so rapid keyboard triage stays instantaneous
+      const oldRating = Math.max(0, Math.min(5, Math.round(target.rating)));
+      const newRating = Math.max(0, Math.min(5, Math.round(rating)));
+      if (oldRating !== newRating) {
+        setRatingCounts((prev) => {
+          const next = prev.slice();
+          next[oldRating] = Math.max(0, (next[oldRating] ?? 0) - 1);
+          next[newRating] = (next[newRating] ?? 0) + 1;
+          return next;
+        });
+      }
       const nextPhotos = curPhotos.map((p, i) =>
         i === index
           ? {
@@ -744,8 +820,14 @@ export default function App() {
     photosRef.current = nextPhotos;
     selectedIndexRef.current = nextIndex;
 
+    const delBucket = Math.max(0, Math.min(5, Math.round(target.rating)));
     setPhotos(nextPhotos);
     setTotalInFolder((t) => Math.max(0, t - 1));
+    setRatingCounts((prev) => {
+      const next = prev.slice();
+      next[delBucket] = Math.max(0, (next[delBucket] ?? 0) - 1);
+      return next;
+    });
     setSelectedIndex(nextIndex);
     setTreeRoot((prev) => (prev ? updateFolderCount(prev, activeFolder, -1) : prev));
 
@@ -784,8 +866,25 @@ export default function App() {
       setIsRecycleBinSelected(false);
       setSelectedFolder(targetFolder);
       setSelectedRatings([]);
+      // Ensure ancestor folders are expanded so the undone photo's folder stays visible in the tree
+      if (targetFolder) {
+        setExpandedPaths((prev) => {
+          const next = new Set(prev);
+          next.add('');
+          const segs = targetFolder.split('/').filter(Boolean);
+          let acc = '';
+          for (let i = 0; i < segs.length - 1; i++) {
+            acc = acc ? `${acc}/${segs[i]}` : segs[i];
+            next.add(acc);
+          }
+          return next;
+        });
+      }
       await refreshTree(config.dirSortOrder);
       await loadFolder(targetFolder, 'all', res.fileName);
+      if (res.fileName) {
+        setScrollTarget({ fileName: res.fileName, tick: Date.now() });
+      }
 
       if (res.action?.type === 'delete') {
         showToast(res.action.recycleId ? `Restored ${res.fileName} from .recycle_bin` : `Unstaged delete for ${res.fileName}`);
@@ -1090,13 +1189,14 @@ export default function App() {
                   onClick={() => handleToggleRatingFilter('all')}
                   aria-pressed={selectedRatings.length === 0}
                   title="Show all photos regardless of rating"
-                  className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                  className={`inline-flex items-center gap-1 px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 tabular-nums ${
                     selectedRatings.length === 0
                       ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'
                   }`}
                 >
-                  All
+                  <span>All</span>
+                  <span className="font-mono text-[10px] opacity-75">{totalInFolder}</span>
                 </button>
                 {(
                   [
@@ -1109,20 +1209,24 @@ export default function App() {
                   ] as const
                 ).map((item) => {
                   const active = selectedRatings.includes(item.val);
+                  const count = ratingCounts[item.val] ?? 0;
                   return (
                     <button
                       key={item.val}
                       type="button"
                       onClick={() => handleToggleRatingFilter(item.val)}
                       aria-pressed={active}
-                      title={getRatingFilterTooltip(item.val)}
-                      className={`px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                      title={`${getRatingFilterTooltip(item.val)} (${count} photo${count === 1 ? '' : 's'})`}
+                      className={`inline-flex items-center gap-1 px-2 py-1 text-xs rounded transition-colors whitespace-nowrap shrink-0 tabular-nums ${
                         active
                           ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
                           : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'
                       }`}
                     >
-                      {item.label}
+                      <span>{item.label}</span>
+                      <span className={`font-mono text-[10px] ${count === 0 && !active ? 'opacity-45' : 'opacity-75'}`}>
+                        {count}
+                      </span>
                     </button>
                   );
                 })}
@@ -1159,11 +1263,29 @@ export default function App() {
                   disabled={applyingChanges}
                   onClick={handleApplyChanges}
                   title={`Write pending changes to disk (${pendingRatingCount} rating${pendingRatingCount === 1 ? '' : 's'}, ${pendingRenameCount} rename${pendingRenameCount === 1 ? '' : 's'}, ${pendingDeleteCount} delete${pendingDeleteCount === 1 ? '' : 's'}) and save photodigest.cache`}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-80 transition-colors whitespace-nowrap shrink-0"
                 >
                   <Check className="w-3.5 h-3.5" />
-                  {applyingChanges ? 'Applying…' : 'Apply Changes'}
-                  <span className="font-mono text-[11px] tabular-nums opacity-90">({pendingCount})</span>
+                  {applyingChanges ? (
+                    <>
+                      <span>
+                        Applying
+                        {applyProgress && applyProgress.total > 0
+                          ? ` ${Math.min(applyProgress.done, applyProgress.total)}/${applyProgress.total}`
+                          : '…'}
+                      </span>
+                      {applyCountdownSec !== null && (
+                        <span className="font-mono text-[11px] tabular-nums opacity-95">
+                          · {applyCountdownSec}s
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      Apply Changes
+                      <span className="font-mono text-[11px] tabular-nums opacity-90">({pendingCount})</span>
+                    </>
+                  )}
                 </button>
               )}
 
@@ -1256,6 +1378,7 @@ export default function App() {
                 ratingFilter={ratingFilter}
                 totalInFolder={totalInFolder}
                 cacheVersion={cacheVersion}
+                scrollTarget={scrollTarget}
                 onSelectIndex={setSelectedIndexSync}
                 onOpenViewer={(idx) => {
                   setSelectedIndexSync(idx);

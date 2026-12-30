@@ -145,6 +145,7 @@ export interface FolderPhotosResult {
   pendingRatingCount?: number;
   pendingRenameCount?: number;
   cachedCount?: number;
+  ratingCounts?: number[];
 }
 
 export interface RenamePhotoResult {
@@ -159,4 +160,13 @@ export interface ApplyChangesResult {
   deletesApplied: number;
   failedCount: number;
   errors: string[];
+}
+
+export interface ApplyProgress {
+  active: boolean;
+  done: number;
+  total: number;
+  phase: 'idle' | 'deleting' | 'rating' | 'renaming' | 'saving' | 'done';
+  startedAtMs: number;
+  etaSeconds?: number;
 }

@@ -8,8 +8,8 @@
 //   4. Stops automatically (thread exits cleanly) once 100% of the library is cached
 
 use crate::cache::{
-    build_folder_cache_atomic, inspect_folder_cache_filenames, is_active_folder_path,
-    is_foreground_busy, record_foreground_activity, CACHE_DB_FILENAME,
+    build_folder_cache_atomic, inspect_folder_cache_filenames, is_active_folder_indexing,
+    is_active_folder_path, is_foreground_busy, record_foreground_activity, CACHE_DB_FILENAME,
 };
 use crate::commands::should_skip_dir_name;
 use serde::{Deserialize, Serialize};
@@ -256,9 +256,10 @@ fn run_scan_loop(state: Arc<Mutex<ScannerInner>>, generation: u64, cfg: ScanConf
             continue;
         }
 
-        // Brief yield only when the user just triggered a folder open or tree expansion.
-        if !pace_delay.is_zero() && is_foreground_busy(250) {
-            thread::sleep(Duration::from_millis(100));
+        // Yield completely while the user's open folder is actively indexing or streaming views,
+        // and briefly after any foreground navigation so the visible folder gets 100% of CPU & SMB.
+        if !pace_delay.is_zero() && (is_active_folder_indexing() || is_foreground_busy(250)) {
+            thread::sleep(Duration::from_millis(120));
             continue;
         }
 
@@ -331,7 +332,10 @@ fn run_scan_loop(state: Arc<Mutex<ScannerInner>>, generation: u64, cfg: ScanConf
 
         let should_cancel = || {
             let inner = state.lock().unwrap_or_else(|e| e.into_inner());
-            inner.generation != generation || inner.paused || is_active_folder_path(&abs_dir)
+            inner.generation != generation
+                || inner.paused
+                || is_active_folder_path(&abs_dir)
+                || (!pace_delay.is_zero() && is_active_folder_indexing())
         };
 
         let t_folder = Instant::now();

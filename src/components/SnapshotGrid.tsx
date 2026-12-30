@@ -1,4 +1,5 @@
 import { AlertCircle, FolderOpen, Image as ImageIcon, RefreshCw } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { formatFileSize } from '../api';
 import { CachedImageRecord, RatingFilter } from '../types';
 import { formatRatingFilterSummary } from '../ratings';
@@ -14,6 +15,7 @@ interface SnapshotGridProps {
   ratingFilter: RatingFilter;
   totalInFolder: number;
   cacheVersion: number;
+  scrollTarget?: { fileName: string; tick: number } | null;
   onSelectIndex: (index: number) => void;
   onOpenViewer: (index: number) => void;
   onRatePhoto: (index: number, rating: number) => void;
@@ -31,6 +33,7 @@ export function SnapshotGrid({
   ratingFilter,
   totalInFolder,
   cacheVersion,
+  scrollTarget,
   onSelectIndex,
   onOpenViewer,
   onRatePhoto,
@@ -38,6 +41,20 @@ export function SnapshotGrid({
   onClearFilter,
   onRetry,
 }: SnapshotGridProps) {
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const [pulseFile, setPulseFile] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!scrollTarget || loading) return;
+    const el = cardRefs.current.get(scrollTarget.fileName);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setPulseFile(scrollTarget.fileName);
+    const timer = window.setTimeout(() => {
+      setPulseFile((cur) => (cur === scrollTarget.fileName ? null : cur));
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [scrollTarget, loading, photos.length]);
   if (loading) {
     return (
       <div className="p-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-5">
@@ -120,10 +137,18 @@ export function SnapshotGrid({
     <div className="p-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-5 content-start">
       {photos.map((photo, index) => {
         const isSelected = index === selectedIndex;
+        const isPulsed = pulseFile === photo.fileName;
 
         return (
           <div
             key={photo.fileName}
+            ref={(el) => {
+              if (el) {
+                cardRefs.current.set(photo.fileName, el);
+              } else {
+                cardRefs.current.delete(photo.fileName);
+              }
+            }}
             role="button"
             tabIndex={0}
             onClick={() => onSelectIndex(index)}
@@ -134,8 +159,10 @@ export function SnapshotGrid({
                 onOpenViewer(index);
               }
             }}
-            className={`group text-left rounded-md overflow-hidden transition-all duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] cursor-pointer border ${
-              isSelected
+            className={`group text-left rounded-md overflow-hidden transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] cursor-pointer border ${
+              isPulsed
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)]/50 shadow-md ring-2 ring-[var(--accent)]'
+                : isSelected
                 ? 'border-[var(--accent)] bg-[var(--bg-surface)] shadow-sm ring-1 ring-[var(--accent)]'
                 : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]'
             }`}
@@ -157,7 +184,7 @@ export function SnapshotGrid({
                   fileSize={photo.fileSize}
                   modifiedAt={photo.modifiedAt}
                   alt={photo.pendingFileName ?? photo.fileName}
-                  loading="lazy"
+                  loading={index < 30 ? 'eager' : 'lazy'}
                   onMetaLoaded={
                     onPhotoMetaLoaded
                       ? (meta) => onPhotoMetaLoaded(photo.fileName, meta)

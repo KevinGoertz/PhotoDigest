@@ -1,6 +1,7 @@
 import {
   AppConfig,
   ApplyChangesResult,
+  ApplyProgress,
   BackgroundScanStatus,
   BulkRateResult,
   CachedImageRecord,
@@ -412,6 +413,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ folder }),
     });
+  },
+
+  getApplyProgress(): Promise<ApplyProgress> {
+    if (isTauriRuntime()) {
+      return tauriInvoke('get_apply_progress');
+    }
+    return requestJson('/api/folder/apply-progress');
   },
 
   runBulkRename(scope: 'folder' | 'library', folder?: string): Promise<RenameResult> {

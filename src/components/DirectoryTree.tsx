@@ -37,11 +37,11 @@ export function DirectoryTree({
     return (
       <div key={node.path || '__root'}>
         <div
-          style={{ paddingLeft: `${8 + depth * 14}px` }}
-          className={`group flex items-center gap-1.5 pr-3 h-8 text-[13px] rounded-md cursor-pointer transition-colors duration-100 select-none ${
+          style={{ paddingLeft: `${5 + depth * 14}px` }}
+          className={`group flex items-center gap-1.5 pr-3 h-8 text-[13px] rounded-md cursor-pointer transition-colors duration-100 select-none border-l-[3px] ${
             isSelected
-              ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-bold ring-1 ring-inset ring-[var(--accent)]/25'
+              : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
           }`}
           onClick={() => onSelectFolder(node.path)}
           role="treeitem"
@@ -72,12 +72,12 @@ export function DirectoryTree({
           {isExpanded && canExpand ? (
             <FolderOpen
               className={`w-4 h-4 shrink-0 ${isSelected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}`}
-              strokeWidth={1.75}
+              strokeWidth={isSelected ? 2.25 : 1.75}
             />
           ) : (
             <Folder
               className={`w-4 h-4 shrink-0 ${isSelected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'}`}
-              strokeWidth={1.75}
+              strokeWidth={isSelected ? 2.25 : 1.75}
             />
           )}
 
@@ -94,7 +94,7 @@ export function DirectoryTree({
 
           <span
             className={`font-mono text-[11px] tabular-nums shrink-0 ${
-              isSelected ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
+              isSelected ? 'text-[var(--accent)] font-bold' : 'text-[var(--text-muted)]'
             }`}
           >
             {node.photoCount}
@@ -146,15 +146,17 @@ export function DirectoryTree({
         <button
           type="button"
           onClick={onSelectRecycleBin}
-          className={`w-full flex items-center gap-2 px-3 h-9 rounded-md text-[13px] transition-colors duration-100 whitespace-nowrap ${
+          className={`w-full flex items-center gap-2 px-3 h-9 rounded-md text-[13px] transition-colors duration-100 whitespace-nowrap border-l-[3px] ${
             isRecycleBinSelected
-              ? 'bg-[var(--danger-soft)] text-[var(--danger)] font-medium'
-              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+              ? 'border-[var(--danger)] bg-[var(--danger-soft)] text-[var(--danger)] font-bold ring-1 ring-inset ring-[var(--danger)]/25'
+              : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
           }`}
         >
-          <Trash2 className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+          <Trash2 className="w-4 h-4 shrink-0" strokeWidth={isRecycleBinSelected ? 2.25 : 1.75} />
           <span className="flex-1 text-left truncate">Recycle Bin</span>
-          <span className="font-mono text-[11px] tabular-nums">{recycleBinCount}</span>
+          <span className={`font-mono text-[11px] tabular-nums ${isRecycleBinSelected ? 'font-bold' : ''}`}>
+            {recycleBinCount}
+          </span>
         </button>
       </div>
     </aside>
