@@ -2107,8 +2107,15 @@ mod tests {
         let snap3 = open_folder_into_memory(dir.path(), "edge_test", 1600, 80, false).expect("reopen2");
         assert_eq!(snap3.rating_counts, [0, 0, 0, 0, 0, 1]);
         assert_eq!(snap3.total_in_folder, 1);
+
+        // Background view stream finishes asynchronously for cached folders.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while is_active_folder_indexing() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(!is_active_folder_indexing());
 
         drop_active_folder_if_matches(dir.path());
+        assert!(!is_active_folder_indexing());
     }
 }
